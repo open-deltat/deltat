@@ -6,6 +6,22 @@ All notable changes to deltat are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+- **Dependencies updated past known advisories** (`cargo update`, no `Cargo.toml` change). The
+  ones on deltat's serving path: rustls 0.23.36 to 0.23.49 (TLS 1.3 messages accepted across
+  encryption levels, ServerHello key-exchange downgrade, Brotli certificate decompression memory,
+  session secrets in `Debug`), rustls-webpki 0.103.9 to 0.103.17 (name constraints, CRL matching
+  and a CRL parsing panic, distrusted intermediates), aws-lc-sys 0.37.0 to 0.48.0 (X.509 name
+  constraints, PKCS7 verification, AES-CCM timing), tokio 1.49.0 to 1.54.2, serde_json 1.0.149
+  to 1.0.157 (stack overflow on deep untrusted input, `RawValue` validation), postgres-protocol
+  0.6.10 to 0.6.13 (via pgwire; SCRAM iteration count, `hstore` decode panic), h2 0.4.13 to
+  0.4.21 and crossbeam-epoch, rand and rustix. tokio-postgres 0.7.16 to 0.7.19 is a
+  dev-dependency used by the test suite only. rkyv dropped out of the tree.
+  Still flagged, as unmaintained only: bincode (the WAL encoding), chrono and rustls-pemfile.
+- TLS setup names the aws-lc-rs provider explicitly, because rustls 0.23.49 deprecates the
+  process-default `ServerConfig::builder()`. It is the same provider and the same protocol
+  versions (TLS 1.3 and 1.2) as before.
+
 ## [0.5.0] - 2026-10-04
 
 The WAL format is unchanged (still 2), so 0.4.0 can read what this release writes and rolling

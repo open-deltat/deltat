@@ -8,6 +8,7 @@ use std::io::{self, BufReader, ErrorKind};
 use std::sync::Arc;
 
 use pgwire::tokio::tokio_rustls::rustls::ServerConfig;
+use pgwire::tokio::tokio_rustls::rustls::crypto::aws_lc_rs;
 use pgwire::tokio::TlsAcceptor;
 
 pub fn load_tls_acceptor(
@@ -31,7 +32,12 @@ pub fn load_tls_acceptor(
     let key = rustls_pemfile::private_key(&mut BufReader::new(File::open(key_path)?))?
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "no private key found in key file"))?;
 
-    let mut config = ServerConfig::builder()
+    // aws-lc-rs is the only provider compiled in (pgwire's default), so naming it keeps what the
+    // deprecated process-default `ServerConfig::builder()` resolved to, minus its hidden panic path.
+    let provider = Arc::new(aws_lc_rs::default_provider());
+    let mut config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
