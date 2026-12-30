@@ -57,6 +57,10 @@ All notable changes to deltat are documented here. The format follows
   failed on `start`, `end` and other numbers, and read `blocking = false` on a rule as true without
   an error. Clients that ask for text, and the simple protocol, get the same results as before. A
   Bind that lists fewer result formats than the query has columns is now refused with `08P01`.
+- **INSERT replies carry the command tag Postgres sends**, `INSERT 0 <rows>`. They said
+  `INSERT <rows>`, so `psql` printed `could not interpret result from server` after every INSERT
+  and psycopg reported a `rowcount` of -1, although the row was written. UPDATE and DELETE replies
+  are unchanged.
 
 ### Security
 - **Dependencies updated past known advisories** (`cargo update`, no `Cargo.toml` change). The
