@@ -7,6 +7,18 @@ All notable changes to deltat are documented here. The format follows
 ## [Unreleased]
 
 ### Fixed
+- **A log compaction can no longer lose a new resource or bring back a deleted one.** A resource
+  created or deleted in the instant between its disk write and its change in memory was missed when a
+  compaction started right then. The running server still answered correctly; after the next restart
+  the new resource was gone, with every rule, hold and booking on it, or the deleted one was back. The
+  window was microseconds wide.
+- **An id used again during a log compaction is no longer lost.** Cancelling a booking and booking
+  again with the same id, or deleting a resource and creating it again, while a compaction was running
+  lost the second write at the next restart, and with a lost booking its slot could be sold twice.
+- **A compaction that fails halfway no longer leads to lost writes.** If the new log file could not be
+  opened after it had replaced the old one, the server went on writing to the replaced file, which no
+  restart reads. It now opens the new file first, and refuses writes if the replacement may not survive
+  a power loss.
 - **An expired hold can no longer be booked.** For the few seconds between a hold running out and the
   reaper sweeping it, a commit still went through if nobody had taken the span, so the same call
   succeeded or failed depending on the sweep. It is now refused with SQLSTATE 42704 and the message
