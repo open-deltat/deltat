@@ -22,6 +22,7 @@ pub use error::EngineError;
 pub use offer::{Blocker, CounterOffer, Refused};
 pub use store::InMemoryStore;
 
+use std::collections::hash_map::{Entry, HashMap};
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -73,7 +74,8 @@ pub(super) enum WalCommand {
     /// already be captured in the snapshot (its resource was snapshotted after the apply), so
     /// the handler drops recorded additions whose id the snapshot carries. Interval mutations
     /// acked before this command are always in the snapshot: each queues its record and applies
-    /// it under the resource write lock, and the snapshot read waits on that lock.
+    /// it under the resource write lock, and the snapshot read waits on that lock. Creates and
+    /// deletes are too: `compact_wal` sends this under `topology_lock`, which they hold until applied.
     /// Begin/Compact pairs never interleave: `compact_wal` serializes under `compact_lock`.
     CompactBegin {
         response: oneshot::Sender<()>,
@@ -87,10 +89,23 @@ pub(super) enum WalCommand {
     },
 }
 
-/// Faults a test can inject into the writer: a delay before each flush, and one failed flush.
+impl WalCommand {
+    /// One record joins the shared group commit; several flush together as `AppendAtomic`, whose
+    /// doc says when that is safe.
+    fn append(events: Vec<Event>, announce: Vec<Announcement>, response: oneshot::Sender<io::Result<()>>) -> Self {
+        match <[Event; 1]>::try_from(events) {
+            Ok([event]) => WalCommand::Append { event, announce, response },
+            Err(events) => WalCommand::AppendAtomic { events, announce, response },
+        }
+    }
+}
+
+/// Faults a test can inject into the writer: a delay before each flush, and one failed flush. Also
+/// counts the flushes, so a test of how often a write waits for the disk needs no stopwatch.
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct WalFaults {
+    pub(crate) flushes: std::sync::atomic::AtomicUsize,
     pub(crate) delay_ms: std::sync::atomic::AtomicU64,
     pub(crate) fail_next_flush: std::sync::atomic::AtomicBool,
 }
@@ -192,6 +207,7 @@ impl Writer {
         }
         #[cfg(test)]
         {
+            self.faults.flushes.fetch_add(1, Ordering::Relaxed);
             let delay = self.faults.delay_ms.load(Ordering::Relaxed);
             if delay > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
@@ -305,46 +321,78 @@ fn wal_poisoned_gauge(wal: &Wal) -> metrics::Gauge {
     metrics::gauge!(crate::observability::WAL_POISONED, "tenant" => tenant)
 }
 
-/// Append the events recorded during the compaction window onto the snapshot events, dropping the
-/// ones the snapshot already captured. Only addition events can duplicate: a create replayed twice
-/// would reset the resource (wiping the snapshot intervals replayed before it) and an interval
-/// added twice would double-count against capacity, so additions whose id the snapshot carries
-/// are dropped. Updates, removals, and deletes replay idempotently on top of either state and
-/// are kept unconditionally (a removal already reflected in the snapshot replays as a no-op).
+/// The log that recreates the state at the end of a compaction window: the snapshot, then the events
+/// recorded while it was taken, folded so that only what still exists is written.
 ///
-/// A recorded `HoldsCommitted` is expanded first. The snapshot takes one resource lock at a time,
-/// so a commit over A and B can land after A was snapshotted and before B was; replayed whole, it
-/// would add B's booking a second time. Expanded, B's booking is an ordinary addition the filter
-/// drops. The compacted file is swapped in by rename, so writing the steps rather than the single
-/// record loses no crash atomicity.
-fn merge_recorded(mut snapshot: Vec<Event>, recorded: Vec<Event>) -> Vec<Event> {
-    let snapshot_ids: std::collections::HashSet<Ulid> =
-        snapshot.iter().filter_map(added_id).collect();
-    snapshot.extend(
-        recorded
-            .iter()
-            .flat_map(Event::per_resource)
-            .filter(|event| added_id(event).is_none_or(|id| !snapshot_ids.contains(&id))),
-    );
-    snapshot
+/// Each resource was snapshotted at its own instant, so a recorded event may or may not be in the
+/// snapshot already, and an id may have been removed and used again in between. That is why the
+/// events are folded in order and not filtered by the ids the snapshot carries: an addition is a
+/// duplicate only while what it adds is still there. Writing it twice would reset a resource or
+/// count an interval twice; leaving out one that came after a removal would lose an acknowledged
+/// write.
+fn merge_recorded(snapshot: Vec<Event>, recorded: Vec<Event>) -> Vec<Event> {
+    let mut log = LiveLog::default();
+    for event in snapshot.into_iter().chain(recorded) {
+        log.push(event);
+    }
+    log.events.into_iter().flatten().collect()
 }
 
-/// The id an event introduces, for `merge_recorded`'s duplicate check. Only the four addition
-/// kinds introduce state keyed by a fresh id; every other kind mutates or removes existing state.
-/// `HoldsCommitted` introduces several, which is why `merge_recorded` expands it before asking.
-fn added_id(event: &Event) -> Option<Ulid> {
-    match event {
-        Event::ResourceCreated { id, .. }
-        | Event::RuleAdded { id, .. }
-        | Event::HoldPlaced { id, .. }
-        | Event::BookingConfirmed { id, .. } => Some(*id),
-        Event::ResourceUpdated { .. }
-        | Event::ResourceDeleted { .. }
-        | Event::RuleUpdated { .. }
-        | Event::RuleRemoved { .. }
-        | Event::HoldReleased { .. }
-        | Event::BookingCancelled { .. }
-        | Event::HoldsCommitted { .. } => None,
+/// A log under construction in which a removal takes back what it removes instead of being written.
+#[derive(Default)]
+struct LiveLog {
+    events: Vec<Option<Event>>,
+    /// For each resource, where the events of everything that exists on it stand in `events`. The
+    /// resource itself is `None`: an interval may carry the same id as its resource.
+    live: HashMap<Ulid, HashMap<Option<Ulid>, Vec<usize>>>,
+}
+
+impl LiveLog {
+    fn push(&mut self, event: Event) {
+        match event {
+            Event::ResourceCreated { id, .. } => self.add(id, None, event),
+            Event::RuleAdded { id, resource_id, .. }
+            | Event::HoldPlaced { id, resource_id, .. }
+            | Event::BookingConfirmed { id, resource_id, .. } => self.add(resource_id, Some(id), event),
+            Event::ResourceUpdated { id, .. } => self.update(id, None, event),
+            Event::RuleUpdated { id, resource_id, .. } => self.update(resource_id, Some(id), event),
+            Event::RuleRemoved { id, resource_id }
+            | Event::HoldReleased { id, resource_id }
+            | Event::BookingCancelled { id, resource_id } => {
+                let gone = self.live.get_mut(&resource_id).and_then(|on_it| on_it.remove(&Some(id)));
+                self.take_back(gone);
+            }
+            Event::ResourceDeleted { id } => {
+                let gone = self.live.remove(&id);
+                self.take_back(gone.into_iter().flat_map(HashMap::into_values));
+            }
+            // Its steps may straddle the snapshots of two resources, so each stands alone. The file
+            // is swapped in by rename, so writing the steps loses no crash atomicity.
+            Event::HoldsCommitted { commits } => {
+                commits.iter().flat_map(HoldCommit::events).for_each(|step| self.push(step));
+            }
+        }
+    }
+
+    fn add(&mut self, resource_id: Ulid, id: Option<Ulid>, event: Event) {
+        if let Entry::Vacant(free) = self.live.entry(resource_id).or_default().entry(id) {
+            free.insert(vec![self.events.len()]);
+            self.events.push(Some(event));
+        }
+    }
+
+    /// An update of something that is gone is dropped, because replaying one inserts the rule anew.
+    fn update(&mut self, resource_id: Ulid, id: Option<Ulid>, event: Event) {
+        if let Some(positions) = self.live.get_mut(&resource_id).and_then(|on_it| on_it.get_mut(&id)) {
+            positions.push(self.events.len());
+            self.events.push(Some(event));
+        }
+    }
+
+    fn take_back(&mut self, gone: impl IntoIterator<Item = Vec<usize>>) {
+        for position in gone.into_iter().flatten() {
+            self.events[position] = None;
+        }
     }
 }
 
@@ -373,9 +421,10 @@ pub struct Engine {
     /// lock-free and their WAL fsync sits between check and index update, so an unserialized
     /// create(child, parent=P)/delete(P) pair could both succeed and durably orphan the child
     /// (every availability query on it then errors NotFound(P)); the same window let duplicate-id
-    /// creates both pass the AlreadyExists check. Only create/delete take this lock, and no
-    /// caller holds a resource guard while acquiring it, so it cannot deadlock with the
-    /// per-resource locks. DDL is rare; serializing it through the fsync is cheap.
+    /// creates both pass the AlreadyExists check. `compact_wal` takes it too, only while it opens
+    /// its recording window, so no create or delete can straddle that moment. No caller holds a
+    /// resource guard while acquiring it, so it cannot deadlock with the per-resource locks. DDL is
+    /// rare; serializing it through the fsync is cheap.
     pub(super) topology_lock: tokio::sync::Mutex<()>,
     /// Set by the WAL writer when a flush fails; the tenant then refuses writes until the tenant
     /// manager rebuilds it from its log (see `Writer`).
@@ -535,9 +584,12 @@ impl Engine {
 
     /// Write one event and wait until it is durable. The caller applies and announces it after.
     async fn wal_append(&self, event: &Event) -> Result<(), EngineError> {
-        let outcome = self
-            .queue(|response| WalCommand::Append { event: event.clone(), announce: Vec::new(), response })
-            .await?;
+        self.wal_append_all(vec![event.clone()]).await
+    }
+
+    /// `wal_append` for several events under one flush.
+    async fn wal_append_all(&self, events: Vec<Event>) -> Result<(), EngineError> {
+        let outcome = self.queue(|response| WalCommand::append(events, Vec::new(), response)).await?;
         Self::durable(outcome).await
     }
 
