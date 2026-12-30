@@ -7,19 +7,25 @@ All notable changes to deltat are documented here. The format follows
 ## [Unreleased]
 
 ### Added
-- **A refused hold or booking now says what is in the way**: `"blocked_by": "hold"` or `"booking"` in
-  the DETAIL JSON. A hold runs out, so waiting can help; a booking does not. It names no id, owner or
-  expiry. A refusal by a hold carries DETAIL even when there is no other time to offer. The payload is
-  still version 1, and the field is absent when nothing takes up the span. Multi-row writes carry no
-  DETAIL, as before.
+- **The DETAIL of a refused hold or booking now says what is in the way**: `"blocked_by": "hold"` or
+  `"booking"`. A hold runs out, so waiting can help; a booking does not. It names no id, owner or
+  expiry. When a hold is in the way, DETAIL is sent even if there is no other time to offer. The
+  payload is still version 1, and the field is absent when the calendar is closed for that time. As
+  before there is no DETAIL at all when a booking is in the way and nothing else is free, for
+  multi-row writes, and for a commit on a resource that has a parent or no opening hours of its own,
+  so a missing DETAIL does not tell which one it was.
 
 ### Fixed
 - **An expired hold can no longer be booked.** For the few seconds between a hold running out and the
   reaper sweeping it, a commit still went through if nobody had taken the span, so the same call
   succeeded or failed depending on the sweep. It is now refused with SQLSTATE 42704 and the message
   `hold expired: <id>`. This never double-booked. When someone had taken the span the refusal used to
-  be 40001; it is 42704 now too. A single hold's refusal still carries alternatives in DETAIL, and
-  lists the same span first if it is still free: place a new hold on it.
+  be 40001; it is 42704 now too. On a resource with its own opening hours and no parent, a single
+  hold's refusal still carries alternatives in DETAIL, the same span among them if it is free:
+  place a new hold on it.
+- **`retry_same_span` in DETAIL is false whenever the calendar is closed for the refused span.** It
+  used to be read from the kind of refusal, so a commit refused after the owner had closed the time
+  said that asking again could work.
 
 ### Security
 - **Dependencies updated past known advisories** (`cargo update`, no `Cargo.toml` change). The

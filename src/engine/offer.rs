@@ -13,7 +13,7 @@ use crate::limits::MAX_VALID_TIMESTAMP_MS;
 use crate::model::{Ms, ResourceState, Span};
 
 use super::availability::availability;
-use super::conflict::check_no_conflict;
+use super::conflict::{check_no_conflict, check_rules_admit};
 use super::EngineError;
 
 /// Rule context already collected at a refusal point.
@@ -46,8 +46,12 @@ pub struct CounterOffer {
     /// detector), so an empty `alternatives` here means "nothing to enumerate", never "nothing is
     /// free". Collapsing the two would have the caller tell a customer the calendar is full.
     pub unscheduled: bool,
-    /// What takes up the requested span. `None` when nothing does: the refusal was about opening
-    /// hours, or about a hold that ran out.
+    /// The opening rules admit the requested span, so asking for it again can work once whatever
+    /// takes it up is gone. Read from the rules and not from the error: a hold can expire on time
+    /// the owner has closed since.
+    pub open: bool,
+    /// What takes up the requested span. `None` when nothing does, and on closed time even with a
+    /// hold on it: that time stays closed when the hold ends, so naming it would mislead.
     pub blocked_by: Option<Blocker>,
 }
 
@@ -134,13 +138,22 @@ pub(crate) fn rank(
     window_end: Ms,
     limit: usize,
 ) -> CounterOffer {
+    let open = check_rules_admit(
+        rs,
+        requested,
+        ctx.inherited_non_blocking,
+        ctx.inherited_blocking,
+        ctx.ancestor_has_schedule,
+    )
+    .is_ok();
+    let blocked_by = if open { Blocker::of(rs, requested, now) } else { None };
     let empty = |unscheduled| CounterOffer {
         requested: *requested,
         as_of: now,
         alternatives: Vec::new(),
         unscheduled,
-        // Depends on why the span was refused, which only the caller knows (Engine::refuse).
-        blocked_by: None,
+        open,
+        blocked_by,
     };
 
     if limit == 0 {

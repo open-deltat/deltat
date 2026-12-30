@@ -642,6 +642,47 @@ async fn engine_commit_hold_rejects_an_expired_hold_the_reaper_has_not_swept() {
     assert_eq!(engine.get_bookings(rid, &[]).await.unwrap().len(), 1);
 }
 
+/// INV-01 when the clock steps back (an NTP correction): the hold ran out, someone else booked its
+/// span, and then the hold looks live again. Only the conflict check stands between that and a
+/// double booking.
+#[tokio::test]
+async fn engine_commit_hold_never_double_books_when_the_clock_steps_back() {
+    let clock = Arc::new(TestClock::new(100));
+    let engine =
+        Engine::with_clock(test_wal_path("commit_hold_clock_back.wal"), Arc::new(NotifyHub::new()), clock.clone())
+            .unwrap();
+    let (rid, hold) = (Ulid::new(), Ulid::new());
+    let span = Span::new(H, 2 * H);
+    engine.create_resource(rid, None, None, 1, None).await.unwrap();
+    engine.place_hold(hold, rid, span, 200).await.unwrap();
+    clock.set(201);
+    engine.confirm_booking(Ulid::new(), rid, span, None).await.expect("the hold ran out");
+
+    clock.set(150);
+    let err = engine.commit_hold(hold, Ulid::new(), None).await.unwrap_err();
+
+    assert!(matches!(err, EngineError::Conflict(_)), "got {err:?}");
+    assert_eq!(engine.get_bookings(rid, &[]).await.unwrap().len(), 1);
+}
+
+/// The sweep must not change the answer: a swept hold is unknown before its booking id is looked at.
+#[tokio::test]
+async fn engine_commit_hold_reports_the_expiry_before_a_reused_booking_id() {
+    let clock = Arc::new(TestClock::new(0));
+    let engine =
+        Engine::with_clock(test_wal_path("commit_hold_expired_reused.wal"), Arc::new(NotifyHub::new()), clock.clone())
+            .unwrap();
+    let (rid, hold, taken_id) = (Ulid::new(), Ulid::new(), Ulid::new());
+    engine.create_resource(rid, None, None, 1, None).await.unwrap();
+    engine.confirm_booking(taken_id, rid, Span::new(3 * H, 4 * H), None).await.unwrap();
+    engine.place_hold(hold, rid, Span::new(H, 2 * H), 1).await.unwrap();
+    clock.set(1);
+
+    let err = engine.commit_hold(hold, taken_id, None).await.unwrap_err();
+
+    assert!(matches!(err, EngineError::HoldExpired(id) if id == hold), "got {err:?}");
+}
+
 #[tokio::test]
 async fn engine_commit_hold_persists_across_replay() {
     let path = test_wal_path("commit_hold_replay.wal");

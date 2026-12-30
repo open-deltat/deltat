@@ -388,15 +388,31 @@ async fn an_expired_hold_on_a_free_span_is_offered_that_span_again() {
     engine.place_hold(hold, rid, wanted, 1).await.unwrap();
     clock.advance(2);
 
-    let refused = engine
-        .commit_holds_offering(vec![(hold, Ulid::new(), None)], COUNTER_OFFER_MAX)
-        .await
-        .expect_err("the hold ran out");
+    let offer_after_commit = async || {
+        let refused = engine
+            .commit_holds_offering(vec![(hold, Ulid::new(), None)], COUNTER_OFFER_MAX)
+            .await
+            .expect_err("the hold ran out");
+        assert!(matches!(refused.error, EngineError::HoldExpired(id) if id == hold), "got {:?}", refused.error);
+        refused.offer.expect("a schedule to offer from")
+    };
 
-    assert!(matches!(refused.error, EngineError::HoldExpired(id) if id == hold), "got {:?}", refused.error);
-    assert!(refused.error.span_can_still_be_won());
-    assert_eq!(refused.offer.map(|o| o.alternatives), Some(vec![wanted]));
-    engine.place_hold(Ulid::new(), rid, wanted, H).await.expect("the offer is one the write path accepts");
+    let offer = offer_after_commit().await;
+    assert!(offer.open);
+    assert_eq!(offer.alternatives, vec![wanted]);
+    let again = Ulid::new();
+    engine.place_hold(again, rid, wanted, H).await.expect("the offer is one the write path accepts");
+    engine.release_hold(again).await.unwrap();
+
+    // The owner closed that time while the hold was running, so asking for it again cannot work, not
+    // even once a second hold on it ends.
+    engine.place_hold(Ulid::new(), rid, wanted, H).await.unwrap();
+    assert_eq!(offer_after_commit().await.blocked_by, Some(Blocker::Hold));
+    engine.add_rule(Ulid::new(), rid, wanted, true).await.unwrap();
+    let offer = offer_after_commit().await;
+    assert!(!offer.open);
+    assert_eq!(offer.blocked_by, None);
+    assert_eq!(offer.alternatives, vec![Span::new(11 * H, 12 * H)]);
 }
 
 /// `offer::rank` must stay a pure, synchronous function of resource state. A refactor that made it

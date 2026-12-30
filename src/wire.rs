@@ -1307,8 +1307,8 @@ struct RefusalDetail<'a> {
     deltat: u8,
     kind: &'a str,
     sqlstate: &'a str,
-    /// Whether retrying the SAME span could succeed. False for a schedule refusal, which carries
-    /// alternatives precisely because the original span will never work.
+    /// Whether retrying the SAME span could succeed. False when the calendar is closed then, which
+    /// carries alternatives precisely because the original span will never work.
     retry_same_span: bool,
     /// Always false, and stated rather than implied. A reader that skipped straight to
     /// `alternatives` must not be able to conclude something was set aside for them.
@@ -1320,8 +1320,8 @@ struct RefusalDetail<'a> {
     /// `"unscheduled"` means the resource publishes no opening hours, so there were no windows to
     /// enumerate. It does not mean the calendar is full.
     schedule: &'a str,
-    /// `"hold"` or `"booking"`: what takes up the requested span. Absent when nothing does. An
-    /// addition to version 1, so a client must treat it as optional.
+    /// `"hold"` or `"booking"`: what takes up the requested span. Absent when nothing does and when
+    /// the calendar is closed then. An addition to version 1, so a client must treat it as optional.
     #[serde(skip_serializing_if = "Option::is_none")]
     blocked_by: Option<&'a str>,
     alternatives: Vec<SpanJson>,
@@ -1354,15 +1354,15 @@ fn engine_err(
     metrics::counter!(crate::observability::ENGINE_ERRORS_TOTAL, "kind" => e.kind()).increment(1);
     let mut info = ErrorInfo::new("ERROR".into(), e.sqlstate().into(), e.to_string());
 
-    // Nothing to say means nothing on the wire. A refusal on a scheduled resource with no free
-    // span emits no DETAIL at all, so absence is already a legal state that every client and every
-    // kernel version has to tolerate. That is what makes the kill switch and version skew safe.
+    // Nothing to say means nothing on the wire. A refusal by a booking on a scheduled resource with
+    // no free span emits no DETAIL at all, so absence is already a legal state that every client and
+    // every kernel version has to tolerate. That is what makes the kill switch and version skew safe.
     if let Some(offer) = offer.filter(|o| o.has_content()) {
         let detail = RefusalDetail {
             deltat: 1,
             kind: e.kind(),
             sqlstate: e.sqlstate(),
-            retry_same_span: e.span_can_still_be_won(),
+            retry_same_span: offer.open,
             reserved: false,
             as_of: offer.as_of,
             resource_id: resource_id.map(|r| r.to_string()),
@@ -1383,7 +1383,7 @@ fn engine_err(
         if let Ok(json) = serde_json::to_string(&detail) {
             let n = offer.alternatives.len();
             info.hint = Some(if n == 0 && !offer.unscheduled {
-                "Nothing else is free nearby, but a hold and not a booking is in the way. \
+                "Nothing was found free in the days after that time, but a hold is in the way of it. \
                  The time may open again when that hold ends."
                     .to_string()
             } else if n == 0 {
@@ -2310,6 +2310,7 @@ mod tests {
             as_of: 500,
             alternatives: vec![Span::new(3_000, 4_000), Span::new(5_000, 6_000)],
             unscheduled: false,
+            open: true,
             blocked_by: None,
         };
         let rid = Ulid::new();
@@ -2346,6 +2347,7 @@ mod tests {
             as_of: 500,
             alternatives: vec![Span::new(9_000, 10_000)],
             unscheduled: false,
+            open: false,
             blocked_by: None,
         };
         let err = engine_err(
@@ -2377,6 +2379,7 @@ mod tests {
             as_of: 500,
             alternatives: vec![],
             unscheduled: true,
+            open: true,
             blocked_by: None,
         };
         let err = engine_err(
