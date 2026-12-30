@@ -11,6 +11,47 @@ All notable changes to deltat are documented here. The format follows
   `bookings` return one row or none. A client whose commit was refused the second time it sent it can
   now tell "the first one booked it" from "the hold ran out" without knowing the resource. The id must
   be the only condition; combined with another it is still refused.
+- **The DETAIL of a refused hold or booking now says what is in the way**: `"blocked_by": "hold"` or
+  `"booking"`. A hold runs out, so waiting can help; a booking does not. It names no id, owner or
+  expiry. When a hold is in the way, DETAIL is sent even if there is no other time to offer. The
+  payload is still version 1, and the field is absent when the calendar is closed for that time. As
+  before there is no DETAIL at all when a booking is in the way and nothing else is free, for
+  multi-row writes, and for a commit on a resource that has a parent or no opening hours of its own,
+  so a missing DETAIL does not tell which one it was.
+
+### Changed
+- **Loading many resources or rules in one statement waits for the disk once**, instead of once per
+  row. 1,000 rows took 3.0 s and now take about 10 ms (measured on an M3 Pro's SSD).
+- **Such a statement is now all or nothing.** A refused row used to leave the rows before it in place.
+  One exception for rules: opening time on a resource after changing the rules of one of its ancestors
+  in the same statement first writes every rule listed before it, and those stay if a later one is
+  refused. A crash during the write can still keep the first rows; the caller then never got an answer.
+- **Listeners get such a statement's changes all at once**, as they do for a batch of bookings. One
+  that falls more than 256 changes behind gets the usual `Lagged` notification and should read again.
+
+### Fixed
+- **A log compaction can no longer lose a new resource or bring back a deleted one.** A resource
+  created or deleted in the instant between its disk write and its change in memory was missed when a
+  compaction started right then. The running server still answered correctly; after the next restart
+  the new resource was gone, with every rule, hold and booking on it, or the deleted one was back. The
+  window was microseconds wide.
+- **An id used again during a log compaction is no longer lost.** Cancelling a booking and booking
+  again with the same id, or deleting a resource and creating it again, while a compaction was running
+  lost the second write at the next restart, and with a lost booking its slot could be sold twice.
+- **A compaction that fails halfway no longer leads to lost writes.** If the new log file could not be
+  opened after it had replaced the old one, the server went on writing to the replaced file, which no
+  restart reads. It now opens the new file first, and refuses writes if the replacement may not survive
+  a power loss.
+- **An expired hold can no longer be booked.** For the few seconds between a hold running out and the
+  reaper sweeping it, a commit still went through if nobody had taken the span, so the same call
+  succeeded or failed depending on the sweep. It is now refused with SQLSTATE 42704 and the message
+  `hold expired: <id>`. This never double-booked. When someone had taken the span the refusal used to
+  be 40001; it is 42704 now too. On a resource with its own opening hours and no parent, a single
+  hold's refusal still carries alternatives in DETAIL, the same span among them if it is free:
+  place a new hold on it.
+- **`retry_same_span` in DETAIL is false whenever the calendar is closed for the refused span.** It
+  used to be read from the kind of refusal, so a commit refused after the owner had closed the time
+  said that asking again could work.
 
 ### Security
 - **Dependencies updated past known advisories** (`cargo update`, no `Cargo.toml` change). The

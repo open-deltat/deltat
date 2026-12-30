@@ -16,7 +16,7 @@ use crate::notify::{Ended, HoldEnd, Notice};
 
 use super::availability::subtract_intervals;
 use super::conflict::{
-    check_batch_capacity, check_no_conflict, check_no_conflict_excluding, check_rules_admit,
+    check_batch_capacity, check_hold_live, check_no_conflict, check_no_conflict_excluding, check_rules_admit,
     reject_repeats, validate_buffer, validate_capacity, validate_label, validate_span,
     validate_timestamp,
 };
@@ -52,60 +52,14 @@ impl Engine {
         capacity: u32,
         buffer_after: Option<Ms>,
     ) -> Result<(), EngineError> {
-        // Serialize against delete (and concurrent creates): the parent-existence and
-        // duplicate-id checks below are lock-free, and the WAL fsync sits between them and the
-        // index update, so an unserialized delete of the parent in that window would durably
-        // orphan this child (see topology_lock).
-        let _topology = self.topology_lock.lock().await;
-        if self.store.resource_count() >= MAX_RESOURCES_PER_TENANT {
-            return Err(EngineError::LimitExceeded("too many resources"));
-        }
-        validate_capacity(capacity)?;
-        validate_buffer(buffer_after)?;
-        if let Some(ref n) = name
-            && n.len() > MAX_NAME_LEN {
-                return Err(EngineError::LimitExceeded("resource name too long"));
-            }
-        if self.store.contains_resource(&id) {
-            return Err(EngineError::AlreadyExists(id));
-        }
-        if let Some(pid) = parent_id {
-            // Cheap checks before the O(depth) walk: self-cycle and parent existence.
-            if pid == id {
-                return Err(EngineError::CycleDetected(id));
-            }
-            if !self.store.contains_resource(&pid) {
-                return Err(EngineError::NotFound(pid));
-            }
-            let mut depth = 0usize;
-            let mut cur = Some(pid);
-            while let Some(cid) = cur {
-                depth += 1;
-                if depth > MAX_HIERARCHY_DEPTH {
-                    return Err(EngineError::LimitExceeded("hierarchy too deep"));
-                }
-                // Lock-free walk via the parent index: exact (no try_read truncation under
-                // contention) and cannot deadlock against a concurrent batch (C1).
-                cur = self.store.get_parent(&cid);
-            }
-        }
-
-        let event = Event::ResourceCreated { id, parent_id, name: name.clone(), capacity, buffer_after };
-        self.wal_append(&event).await?;
-        let rs = ResourceState::new(id, parent_id, name, capacity, buffer_after);
-        self.store.insert_resource(id, Arc::new(RwLock::new(rs)));
-        if let Some(pid) = parent_id {
-            self.store.add_child(pid, id);
-        }
-        self.publish(id, parent_id, &Notice::of(&event));
-        Ok(())
+        self.batch_create_resources(vec![(id, parent_id, name, capacity, buffer_after)]).await
     }
 
-    /// Create several resources in one request. Each goes through the single-resource path with its
-    /// full validation (parent existence, hierarchy depth, cycle, limits). Applied in list order, so
-    /// a row may reference a parent created earlier in the same batch. The win is collapsing N client
-    /// round-trips into one Command; semantics match the SDK's prior per-row creates, including that
-    /// a mid-batch failure leaves earlier resources created.
+    /// Create several resources under one fsync. A refused row creates none of them. Rows are judged
+    /// in list order, so a row may name a parent created earlier in the same batch.
+    ///
+    /// They stay separate WAL records, so a crash in the middle of the write can keep the first few.
+    /// That is safe: the caller was never told they exist, and a parent always precedes its children.
     pub async fn batch_create_resources(
         &self,
         resources: Vec<ResourceRow>,
@@ -113,8 +67,81 @@ impl Engine {
         if resources.len() > MAX_BATCH_SIZE {
             return Err(EngineError::LimitExceeded("batch too large"));
         }
-        for (id, parent_id, name, capacity, buffer_after) in resources {
-            self.create_resource(id, parent_id, name, capacity, buffer_after).await?;
+        if resources.is_empty() {
+            return Ok(());
+        }
+        // Serialize against delete (and concurrent creates): the parent-existence and
+        // duplicate-id checks below are lock-free, and the WAL fsync sits between them and the
+        // index update, so an unserialized delete of a parent in that window would durably
+        // orphan its new child (see topology_lock).
+        let _topology = self.topology_lock.lock().await;
+        if self.store.resource_count() + resources.len() > MAX_RESOURCES_PER_TENANT {
+            return Err(EngineError::LimitExceeded("too many resources"));
+        }
+        let mut earlier_rows = HashMap::new();
+        for row in &resources {
+            self.check_new_resource(row, &earlier_rows)?;
+            earlier_rows.insert(row.0, row.1);
+        }
+
+        let events: Vec<Event> = resources
+            .iter()
+            .cloned()
+            .map(|(id, parent_id, name, capacity, buffer_after)| Event::ResourceCreated {
+                id,
+                parent_id,
+                name,
+                capacity,
+                buffer_after,
+            })
+            .collect();
+        self.wal_append_all(events.clone()).await?;
+
+        for ((id, parent_id, name, capacity, buffer_after), event) in resources.into_iter().zip(&events) {
+            let rs = ResourceState::new(id, parent_id, name, capacity, buffer_after);
+            self.store.insert_resource(id, Arc::new(RwLock::new(rs)));
+            if let Some(pid) = parent_id {
+                self.store.add_child(pid, id);
+            }
+            self.publish(id, parent_id, &Notice::of(event));
+        }
+        Ok(())
+    }
+
+    /// Whether a resource may be created, given the store and the rows of its batch already judged
+    /// (id to parent). Call it under `topology_lock`.
+    fn check_new_resource(
+        &self,
+        (id, parent_id, name, capacity, buffer_after): &ResourceRow,
+        earlier_rows: &HashMap<Ulid, Option<Ulid>>,
+    ) -> Result<(), EngineError> {
+        validate_capacity(*capacity)?;
+        validate_buffer(*buffer_after)?;
+        if name.as_ref().is_some_and(|n| n.len() > MAX_NAME_LEN) {
+            return Err(EngineError::LimitExceeded("resource name too long"));
+        }
+        let exists = |id: &Ulid| earlier_rows.contains_key(id) || self.store.contains_resource(id);
+        if exists(id) {
+            return Err(EngineError::AlreadyExists(*id));
+        }
+        let Some(pid) = parent_id else {
+            return Ok(());
+        };
+        // Cheap checks before the O(depth) walk: self-cycle and parent existence.
+        if pid == id {
+            return Err(EngineError::CycleDetected(*id));
+        }
+        if !exists(pid) {
+            return Err(EngineError::NotFound(*pid));
+        }
+        // Lock-free walk via the parent index: exact (no try_read truncation under contention) and
+        // cannot deadlock against a concurrent batch (C1).
+        let ancestors = std::iter::successors(Some(*pid), |above| match earlier_rows.get(above) {
+            Some(parent) => *parent,
+            None => self.store.get_parent(above),
+        });
+        if ancestors.take(MAX_HIERARCHY_DEPTH + 1).count() > MAX_HIERARCHY_DEPTH {
+            return Err(EngineError::LimitExceeded("hierarchy too deep"));
         }
         Ok(())
     }
@@ -219,26 +246,7 @@ impl Engine {
         span: Span,
         blocking: bool,
     ) -> Result<(), EngineError> {
-        validate_span(&span)?;
-        let rs = self
-            .get_resource(&resource_id)
-            .ok_or(EngineError::NotFound(resource_id))?;
-        // Coverage check BEFORE taking the child write guard: check_parent_coverage locks the parent
-        // (and its ancestors), and holding the child guard across that is the ABBA half of a deadlock
-        // with batch_confirm_bookings (C1). parent_id is immutable, read lock-free.
-        if !blocking
-            && let Some(parent_id) = self.store.get_parent(&resource_id) {
-                self.check_parent_coverage(parent_id, span).await?;
-            }
-
-        let mut guard = rs.write().await;
-        self.reject_reused_id(id)?;
-        if guard.intervals.len() >= MAX_INTERVALS_PER_RESOURCE {
-            return Err(EngineError::LimitExceeded("too many intervals on resource"));
-        }
-
-        let event = Event::RuleAdded { id, resource_id, span, blocking };
-        self.persist_and_apply(resource_id, &mut guard, &event).await
+        self.batch_add_rules(vec![(id, resource_id, span, blocking)]).await
     }
 
     /// AVAIL-09: a non-blocking rule must lie within the parent's availability, else it would open
@@ -257,20 +265,87 @@ impl Engine {
         Ok(())
     }
 
-    /// Add several rules in one request. Rules are independent: they carry no capacity/conflict
-    /// interaction with each other (unlike batch bookings), so each is applied via the single-rule
-    /// path with its full validation (span, parent coverage, interval limit). The win is collapsing
-    /// N client round-trips into one Command; semantics match the SDK's prior per-row inserts,
-    /// including that a mid-batch failure leaves earlier rules applied.
+    /// Add several rules `(id, resource_id, span, blocking)` under one fsync. A refused rule adds none
+    /// of them.
+    ///
+    /// The exception is a batch that opens time on a resource after changing the rules of one of its
+    /// ancestors. That opening is judged against the ancestor's new rules (AVAIL-09), so everything
+    /// before it is written first, as a step of its own, and stays if a later step is refused.
     pub async fn batch_add_rules(
         &self,
-        rules: Vec<(Ulid, Ulid, Span, bool)>,
+        rules: Vec<RuleRow>,
     ) -> Result<(), EngineError> {
         if rules.len() > MAX_BATCH_SIZE {
             return Err(EngineError::LimitExceeded("batch too large"));
         }
-        for (id, resource_id, span, blocking) in rules {
-            self.add_rule(id, resource_id, span, blocking).await?;
+        reject_repeats(rules.iter().map(|(id, ..)| *id))?;
+        for (_, resource_id, span, _) in &rules {
+            validate_span(span)?;
+            if !self.store.contains_resource(resource_id) {
+                return Err(EngineError::NotFound(*resource_id));
+            }
+        }
+
+        let mut step: Vec<RuleRow> = Vec::new();
+        let mut changed = BTreeSet::new();
+        for rule in rules {
+            let (_, resource_id, _, blocking) = rule;
+            let relies_on_step = !blocking
+                && self
+                    .recipients(resource_id, self.store.get_parent(&resource_id))
+                    .iter()
+                    .skip(1)
+                    .any(|ancestor| changed.contains(ancestor));
+            if relies_on_step {
+                self.add_rules_together(std::mem::take(&mut step)).await?;
+                changed.clear();
+            }
+            changed.insert(resource_id);
+            step.push(rule);
+        }
+        self.add_rules_together(step).await
+    }
+
+    /// One step of `batch_add_rules`: check every rule, write all of them with one flush, then apply.
+    async fn add_rules_together(&self, mut rules: Vec<RuleRow>) -> Result<(), EngineError> {
+        if rules.is_empty() {
+            return Ok(());
+        }
+        // Coverage checks BEFORE taking the write guards: check_parent_coverage locks the parent
+        // (and its ancestors), and holding a child's guard across that is the ABBA half of a deadlock
+        // with batch_confirm_bookings (C1). parent_id is immutable, read lock-free.
+        for (_, resource_id, span, blocking) in &rules {
+            if !blocking && let Some(parent_id) = self.store.get_parent(resource_id) {
+                self.check_parent_coverage(parent_id, *span).await?;
+            }
+        }
+
+        let mut locked = self.lock_resources(rules.iter().map(|(_, resource_id, ..)| *resource_id)).await?;
+        let mut added: HashMap<Ulid, usize> = HashMap::new();
+        for (id, resource_id, ..) in &rules {
+            self.reject_reused_id(*id)?;
+            *added.entry(*resource_id).or_default() += 1;
+        }
+        if locked.iter().any(|(id, guard)| guard.intervals.len() + added[id] > MAX_INTERVALS_PER_RESOURCE) {
+            return Err(EngineError::LimitExceeded("too many intervals on resource"));
+        }
+
+        // A crash in the middle of the write can keep the first records and lose the rest. Closing
+        // rules go first, so no opening rule is kept without the closings meant to cut into it. (A
+        // lost opening can still leave a resource on its ancestor's wider hours.)
+        rules.sort_by_key(|(.., blocking)| !blocking);
+        let events: Vec<Event> = rules
+            .into_iter()
+            .map(|(id, resource_id, span, blocking)| Event::RuleAdded { id, resource_id, span, blocking })
+            .collect();
+        self.wal_append_all(events.clone()).await?;
+        for event in &events {
+            if let Some(resource_id) = super::event_resource_id(event)
+                && let Some(guard) = locked.get_mut(&resource_id)
+            {
+                self.store.apply_event(guard, event);
+                self.publish(resource_id, guard.parent_id, &Notice::of(event));
+            }
         }
         Ok(())
     }
@@ -460,13 +535,20 @@ impl Engine {
             let guard = &locked[&resource_id];
             // Checked under the lock: an id released, reaped or never a hold is NotFound here even
             // if it resolved above. The booking takes exactly the held span.
-            let span = find_interval_of_kind(guard, &hold_id, is_hold)?.span;
-            // Caller input, so the reuse hole of confirm_booking applies. Rejected before the
-            // append, so the hold survives and a retry with a fresh id still has something to commit.
-            self.reject_reused_id(booking_id)?;
-            // The batch's other holds stay counted, which is exact: each becomes a booking of the
-            // same span, so the load does not change.
-            if let Err(error) = check_no_conflict_excluding(guard, &span, now, Some(hold_id)) {
+            let hold = find_interval_of_kind(guard, &hold_id, is_hold)?;
+            let span = hold.span;
+            // Expiry first: the reaper sweeps every few seconds, and without this check a commit
+            // that beat the sweep booked with a hold that no longer counts (AVAIL-11).
+            // The booking id is caller input, so the reuse hole of confirm_booking applies. Rejected
+            // before the append, so the hold survives and a retry with a fresh id still has
+            // something to commit.
+            // The conflict check is not made redundant by the expiry check: a clock that steps back
+            // revives a hold whose span was sold meanwhile. The batch's other holds stay counted in
+            // it, which is exact: each becomes a booking of the same span, so the load does not change.
+            let admitted = check_hold_live(hold, now)
+                .and_then(|()| self.reject_reused_id(booking_id))
+                .and_then(|()| check_no_conflict_excluding(guard, &span, now, Some(hold_id)));
+            if let Err(error) = admitted {
                 let can_offer = guard.parent_id.is_none() && guard.has_non_blocking_rule();
                 let limit = if can_offer { offer_limit } else { 0 };
                 let window_end = offer_window(&span, limit).end;
@@ -649,10 +731,7 @@ impl Engine {
     ) -> Result<(), EngineError> {
         let changes: Vec<Event> = records.iter().flat_map(Event::per_resource).collect();
         let outcome = self
-            .queue(|response| match <[Event; 1]>::try_from(records) {
-                Ok([event]) => WalCommand::Append { event, announce, response },
-                Err(events) => WalCommand::AppendAtomic { events, announce, response },
-            })
+            .queue(|response| WalCommand::append(records, announce, response))
             .await?;
         for (resource_id, guard) in locked.iter_mut() {
             for change in changes.iter().filter(|c| super::event_resource_id(c) == Some(*resource_id)) {
@@ -942,6 +1021,12 @@ impl Engine {
         // Open the recording window BEFORE snapshotting: a mutation acked while the snapshot loop
         // runs lands in the old file the swap replaces, so the writer must capture it and carry it
         // into the compacted file, or the acknowledged write is erased (see WalCommand::CompactBegin).
+        //
+        // Opened under topology_lock, which create and delete hold from their append until memory
+        // has the change. One caught in between would be on disk before the window and in neither
+        // the recording nor the snapshot, so the swap would lose a create or undo a delete. Held
+        // only for this step: creates during the snapshot are recorded and must not wait for it.
+        let topology = self.topology_lock.lock().await;
         let (begin_tx, begin_rx) = oneshot::channel();
         self.wal_tx
             .send(WalCommand::CompactBegin { response: begin_tx })
@@ -950,6 +1035,7 @@ impl Engine {
         begin_rx
             .await
             .map_err(|_| EngineError::WalError("WAL writer dropped response".into()))?;
+        drop(topology);
 
         // Snapshot each resource under an awaited read lock. A resource mid-mutation holds its
         // write lock across an awaited WAL append, so try_read would fail; unwrapping it panics
