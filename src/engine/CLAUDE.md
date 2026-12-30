@@ -49,6 +49,10 @@ Lock ordering already exists and is ABBA-safe (`lock_resources` locks in ascendi
 hold a resource write guard while awaiting another resource's lock; collect what you need from
 ancestors *before* taking the guard, which is what `collect_inherited_rules` is for.
 
+A write takes a resource's lock through `lock_resource` (or `lock_resources`, which uses it), never
+from an `Arc` it fetched itself. The resource can be deleted while the write waits, and a write to a
+deleted one is acknowledged and then nowhere. `tests/deletion.rs` pins this per kind of write.
+
 ## Two write paths (#25)
 
 - **`persist_early`** for writes that only take time away: holds, bookings, commits and their

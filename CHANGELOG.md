@@ -30,6 +30,11 @@ All notable changes to deltat are documented here. The format follows
   that falls more than 256 changes behind gets the usual `Lagged` notification and should read again.
 
 ### Fixed
+- **A write that waits while its resource is deleted is now refused.** A booking, hold, rule or update
+  sent at the same moment as the delete could be answered OK and then be nowhere, and its id could not
+  be used again. It now gets the usual not-found error.
+- **The ids on a deleted resource stay free after a restart.** The running server freed them; a restart
+  took them back for good, so using one again was refused as already existing.
 - **A log compaction can no longer lose a new resource or bring back a deleted one.** A resource
   created or deleted in the instant between its disk write and its change in memory was missed when a
   compaction started right then. The running server still answered correctly; after the next restart

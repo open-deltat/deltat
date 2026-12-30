@@ -151,33 +151,17 @@ impl Engine {
         // passed its parent check but not yet indexed itself, so without this lock the delete
         // and the create both succeed and the child is durably orphaned (see topology_lock).
         let _topology = self.topology_lock.lock().await;
-        if !self.store.contains_resource(&id) {
-            return Err(EngineError::NotFound(id));
-        }
         if self.store.has_children(&id) {
             return Err(EngineError::HasChildren(id));
         }
-
-        let Some(rs) = self.get_resource(&id) else {
-            return Err(EngineError::NotFound(id));
-        };
-        let guard = rs.read().await;
-        let parent_id = guard.parent_id;
-        // Unmap every entity (rule/hold/booking) this resource owned. Without this the
-        // entity->resource index keeps dangling rows that resolve to a resource that no longer
-        // exists, so a stale id would resolve past the delete instead of returning NotFound.
-        for interval in &guard.intervals {
-            self.store.unmap_entity(&interval.id);
-        }
-        if let Some(pid) = parent_id {
-            self.store.remove_child(&pid, &id);
-        }
-        drop(guard);
+        // Held until the resource is out of the store, so that a write waiting for it finds it gone
+        // (see lock_resource).
+        let guard = self.lock_resource(id).await?;
 
         let event = Event::ResourceDeleted { id };
         self.wal_append(&event).await?;
-        self.store.remove_resource(&id);
-        self.publish(id, parent_id, &Notice::of(&event));
+        self.store.remove_resource(&guard);
+        self.publish(id, guard.parent_id, &Notice::of(&event));
         // Deliver the deletion to current listeners above, then reclaim the channel so a
         // long-lived tenant does not leak one broadcast sender per ever-deleted resource.
         self.notify.remove(&id);
@@ -386,9 +370,6 @@ impl Engine {
     ) -> Result<(), Refused> {
         validate_span(&span)?;
         let expires_at = self.hold_expiry(expires_at)?;
-        let rs = self
-            .get_resource(&resource_id)
-            .ok_or(EngineError::NotFound(resource_id))?;
         // T-03 schedule context, collected BEFORE the write guard (holding it while awaiting
         // ancestor locks is the ABBA half of a deadlock, C1); own rules are then read under
         // the guard inside check_rules_admit.
@@ -402,7 +383,7 @@ impl Engine {
         let (inherited_nb, inherited_blocking, ancestor_has_schedule) = self
             .collect_inherited_rules(resource_id, parent_id, &rule_window)
             .await?;
-        let guard = rs.write_owned().await;
+        let guard = self.lock_resource(resource_id).await?;
         self.reject_reused_id(id)?;
         if guard.intervals.len() >= MAX_INTERVALS_PER_RESOURCE {
             return Err(EngineError::LimitExceeded("too many intervals on resource").into());
@@ -603,16 +584,13 @@ impl Engine {
     ) -> Result<(), Refused> {
         validate_span(&span)?;
         validate_label(label.as_ref())?;
-        let rs = self
-            .get_resource(&resource_id)
-            .ok_or(EngineError::NotFound(resource_id))?;
         // T-03 schedule context, collected BEFORE the write guard (C1); see place_hold.
         let parent_id = self.store.get_parent(&resource_id);
         let rule_window = offer_window(&span, offer_limit);
         let (inherited_nb, inherited_blocking, ancestor_has_schedule) = self
             .collect_inherited_rules(resource_id, parent_id, &rule_window)
             .await?;
-        let guard = rs.write_owned().await;
+        let guard = self.lock_resource(resource_id).await?;
         self.reject_reused_id(id)?;
         if guard.intervals.len() >= MAX_INTERVALS_PER_RESOURCE {
             return Err(EngineError::LimitExceeded("too many intervals on resource").into());
@@ -706,8 +684,7 @@ impl Engine {
     async fn lock_resources(&self, resource_ids: impl IntoIterator<Item = Ulid>) -> Result<Locked, EngineError> {
         let mut locked = Locked::new();
         for rid in resource_ids.into_iter().collect::<BTreeSet<_>>() {
-            let rs = self.get_resource(&rid).ok_or(EngineError::NotFound(rid))?;
-            locked.insert(rid, rs.write_owned().await);
+            locked.insert(rid, self.lock_resource(rid).await?);
         }
         Ok(locked)
     }
@@ -878,10 +855,7 @@ impl Engine {
             && n.len() > MAX_NAME_LEN {
                 return Err(EngineError::LimitExceeded("resource name too long"));
             }
-        let rs = self
-            .get_resource(&id)
-            .ok_or(EngineError::NotFound(id))?;
-        let mut guard = rs.write().await;
+        let mut guard = self.lock_resource(id).await?;
 
         let event = Event::ResourceUpdated { id, name, capacity, buffer_after };
         self.persist_and_apply(id, &mut guard, &event).await
@@ -903,10 +877,7 @@ impl Engine {
             && let Some(parent_id) = self.store.get_parent(&resource_id) {
                 self.check_parent_coverage(parent_id, span).await?;
             }
-        let rs = self
-            .get_resource(&resource_id)
-            .ok_or(EngineError::NotFound(resource_id))?;
-        let mut guard = rs.write().await;
+        let mut guard = self.lock_resource(resource_id).await?;
         // The id must resolve to a rule; the entity index matches any kind, so without this
         // update_rule(booking_id) would morph a booking into a rule.
         find_interval_of_kind(&guard, &id, is_rule)?;

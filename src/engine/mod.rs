@@ -28,7 +28,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use tokio::sync::{mpsc, oneshot, RwLock};
+use tokio::sync::{mpsc, oneshot, OwnedRwLockWriteGuard, RwLock};
 use ulid::Ulid;
 
 use crate::clock::{Clock, SystemClock};
@@ -491,12 +491,8 @@ impl Engine {
                 }
                 Event::ResourceDeleted { id } => {
                     if let Some(rs) = engine.store.get_resource(id) {
-                        let guard = rs.try_read().expect("replay: uncontended read");
-                        if let Some(pid) = guard.parent_id {
-                            engine.store.remove_child(&pid, id);
-                        }
+                        engine.store.remove_resource(&rs.try_read().expect("replay: uncontended read"));
                     }
-                    engine.store.remove_resource(id);
                 }
                 Event::HoldsCommitted { commits } => {
                     let resource_ids: std::collections::BTreeSet<Ulid> =
@@ -662,19 +658,30 @@ impl Engine {
         Announcement { recipients: self.recipients(resource_id, parent_id), notice }
     }
 
+    /// Write-lock a resource. Every write takes its locks here.
+    ///
+    /// The resource can be deleted while this waits. What the lock then guards is reachable by
+    /// nobody, and a write to it would be acknowledged and lost, so it is refused as if it had come
+    /// after the delete. `delete_resource` holds the same lock until the resource is out of the
+    /// store, which is what makes looking once more enough.
+    pub(super) async fn lock_resource(&self, id: Ulid) -> Result<OwnedRwLockWriteGuard<ResourceState>, EngineError> {
+        let rs = self.get_resource(&id).ok_or(EngineError::NotFound(id))?;
+        let guard = rs.clone().write_owned().await;
+        match self.get_resource(&id) {
+            Some(current) if Arc::ptr_eq(&current, &rs) => Ok(guard),
+            _ => Err(EngineError::NotFound(id)),
+        }
+    }
+
     /// Lookup entity → resource, get resource, acquire write lock.
     pub(super) async fn resolve_entity_write(
         &self,
         entity_id: &Ulid,
-    ) -> Result<(Ulid, tokio::sync::OwnedRwLockWriteGuard<ResourceState>), EngineError> {
+    ) -> Result<(Ulid, OwnedRwLockWriteGuard<ResourceState>), EngineError> {
         let resource_id = self
             .get_resource_for_entity(entity_id)
             .ok_or(EngineError::NotFound(*entity_id))?;
-        let rs = self
-            .get_resource(&resource_id)
-            .ok_or(EngineError::NotFound(resource_id))?;
-        let guard = rs.write_owned().await;
-        Ok((resource_id, guard))
+        Ok((resource_id, self.lock_resource(resource_id).await?))
     }
 }
 

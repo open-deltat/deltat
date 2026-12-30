@@ -9,6 +9,7 @@ mod capacity_buffer;
 mod compaction_merge;
 mod conflicts;
 mod counter_offer;
+mod deletion;
 mod gc;
 mod hardening;
 mod hierarchy;
