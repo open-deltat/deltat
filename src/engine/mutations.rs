@@ -20,7 +20,7 @@ use super::conflict::{
     reject_repeats, validate_buffer, validate_capacity, validate_label, validate_span,
     validate_timestamp,
 };
-use super::offer::{self, Refused};
+use super::offer::{self, Blocker, CounterOffer, Refused};
 use super::{Announcement, Engine, EngineError, WalCommand};
 
 /// The rule-collection window for a write that may need to offer alternatives.
@@ -197,7 +197,9 @@ impl Engine {
             inherited_blocking,
             ancestor_has_schedule,
         };
-        let offer = offer::rank(rs, span, &ctx, now, window_end, offer_limit);
+        // Closed time stays closed when the hold on it ends, so naming that hold would mislead.
+        let blocked_by = if error.span_can_still_be_won() { Blocker::of(rs, span, now) } else { None };
+        let offer = CounterOffer { blocked_by, ..offer::rank(rs, span, &ctx, now, window_end, offer_limit) };
         crate::observability::record_counter_offer(error.kind(), &offer);
         Refused {
             error,

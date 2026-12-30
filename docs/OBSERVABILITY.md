@@ -124,7 +124,8 @@ contention against everything else**:
 **SQLSTATE `40001` (serialization_failure) means the caller lost a race and should retry.** It
 covers exactly `conflict` (two clients raced for one span) and `capacity_exceeded` (the slot
 filled first). PostgreSQL drivers already treat 40001 as "try again"; the caller should pick
-another span or retry, not surface a failure. A steady rate of 40001 on a busy resource is the
+another span or retry, not surface a failure. The refusal's DETAIL says which is wiser:
+`"blocked_by": "hold"` can clear on its own, `"booking"` cannot. A steady rate of 40001 on a busy resource is the
 system working as designed.
 
 **Everything else must not be retried blindly.** Retrying a `23505` or a `42704` returns the

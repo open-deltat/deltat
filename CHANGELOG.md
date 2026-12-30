@@ -6,6 +6,13 @@ All notable changes to deltat are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- **A refused hold or booking now says what is in the way**: `"blocked_by": "hold"` or `"booking"` in
+  the DETAIL JSON. A hold runs out, so waiting can help; a booking does not. It names no id, owner or
+  expiry. A refusal by a hold carries DETAIL even when there is no other time to offer. The payload is
+  still version 1, and the field is absent when nothing takes up the span. Multi-row writes carry no
+  DETAIL, as before.
+
 ### Fixed
 - **An expired hold can no longer be booked.** For the few seconds between a hold running out and the
   reaper sweeping it, a commit still went through if nobody had taken the span, so the same call

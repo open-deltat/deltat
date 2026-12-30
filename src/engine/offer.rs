@@ -13,6 +13,7 @@ use crate::limits::MAX_VALID_TIMESTAMP_MS;
 use crate::model::{Ms, ResourceState, Span};
 
 use super::availability::availability;
+use super::conflict::check_no_conflict;
 use super::EngineError;
 
 /// Rule context already collected at a refusal point.
@@ -45,13 +46,45 @@ pub struct CounterOffer {
     /// detector), so an empty `alternatives` here means "nothing to enumerate", never "nothing is
     /// free". Collapsing the two would have the caller tell a customer the calendar is full.
     pub unscheduled: bool,
+    /// What takes up the requested span. `None` when nothing does: the refusal was about opening
+    /// hours, or about a hold that ran out.
+    pub blocked_by: Option<Blocker>,
+}
+
+/// Whether waiting could free a refused span: a hold runs out on its own, a booking does not.
+/// Deliberately no id, owner or expiry, which would let a caller list other people's holds (SHR-21).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Blocker {
+    /// The span would be free if every live hold ran out.
+    Hold,
+    /// It would be taken even then.
+    Booking,
+}
+
+impl Blocker {
+    pub fn label(self) -> &'static str {
+        match self {
+            Blocker::Hold => "hold",
+            Blocker::Booking => "booking",
+        }
+    }
+
+    pub(crate) fn of(rs: &ResourceState, span: &Span, now: Ms) -> Option<Self> {
+        let taken_at = |instant| check_no_conflict(rs, span, instant).is_err();
+        if !taken_at(now) {
+            return None;
+        }
+        // At the end of time every hold has run out and only bookings are left.
+        Some(if taken_at(Ms::MAX) { Blocker::Booking } else { Blocker::Hold })
+    }
 }
 
 impl CounterOffer {
     /// Whether there is anything worth putting on the wire. A scheduled resource with nothing free
-    /// says nothing at all, rather than sending an empty list that reads like a claim.
+    /// says nothing at all, rather than sending an empty list that reads like a claim, unless a hold
+    /// is what is in the way: then the span may come back, and that is worth knowing.
     pub fn has_content(&self) -> bool {
-        !self.alternatives.is_empty() || self.unscheduled
+        !self.alternatives.is_empty() || self.unscheduled || self.blocked_by == Some(Blocker::Hold)
     }
 }
 
@@ -106,6 +139,8 @@ pub(crate) fn rank(
         as_of: now,
         alternatives: Vec::new(),
         unscheduled,
+        // Depends on why the span was refused, which only the caller knows (Engine::refuse).
+        blocked_by: None,
     };
 
     if limit == 0 {
@@ -148,9 +183,7 @@ pub(crate) fn rank(
         .collect();
 
     CounterOffer {
-        requested: *requested,
-        as_of: now,
         alternatives,
-        unscheduled: false,
+        ..empty(false)
     }
 }

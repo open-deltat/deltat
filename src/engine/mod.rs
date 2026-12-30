@@ -19,7 +19,7 @@ mod verify;
 
 pub use availability::{availability, compute_saturated_spans, merge_overlapping, subtract_intervals};
 pub use error::EngineError;
-pub use offer::{CounterOffer, Refused};
+pub use offer::{Blocker, CounterOffer, Refused};
 pub use store::InMemoryStore;
 
 use std::io;

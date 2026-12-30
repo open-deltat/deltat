@@ -350,6 +350,62 @@ async fn a_refusal_carries_its_alternatives_in_the_detail_field() {
     }
 }
 
+/// A hold runs out, a booking does not, so a refused caller needs to know which one it met: wait for
+/// the first, look elsewhere after the second.
+#[tokio::test]
+async fn a_refusal_says_whether_a_hold_or_a_booking_is_in_the_way() {
+    let (addr, _tm) = start_test_server().await;
+    let client = connect(addr, "default").await;
+    let detail_of_refusal = async |rid: Ulid, start: i64, end: i64| -> serde_json::Value {
+        let refused = client
+            .batch_execute(&format!(
+                r#"INSERT INTO bookings (id, resource_id, start, "end") VALUES ('{}', '{rid}', {start}, {end})"#,
+                Ulid::new()
+            ))
+            .await
+            .expect_err("the span must be refused");
+        let detail = refused.as_db_error().and_then(|e| e.detail()).expect("a refusal with DETAIL").to_string();
+        serde_json::from_str(&detail).unwrap()
+    };
+    let write = async |sql: String| client.batch_execute(&sql).await.unwrap();
+    let hold = |rid: Ulid, start: i64, end: i64| {
+        let id = Ulid::new();
+        (id, format!(
+            r#"INSERT INTO holds (id, resource_id, start, "end", expires_at) VALUES ('{id}', '{rid}', {start}, {end}, 32503680000000)"#
+        ))
+    };
+    let book = |rid: Ulid, start: i64, end: i64| format!(
+        r#"INSERT INTO bookings (id, resource_id, start, "end") VALUES ('{}', '{rid}', {start}, {end})"#,
+        Ulid::new()
+    );
+
+    // Open 1000..2000. The hold takes all of it, so there is nothing else to offer: exactly when
+    // knowing that it may come back matters most.
+    let held = create_bookable_resource(&client).await;
+    let (hold_id, place) = hold(held, 1000, 2000);
+    write(place).await;
+    let detail = detail_of_refusal(held, 1200, 1400).await;
+    assert_eq!(detail["blocked_by"], "hold");
+    assert_eq!(detail["alternatives"], serde_json::json!([]));
+    assert!(!detail.to_string().contains(&hold_id.to_string()), "whose hold it is stays private");
+
+    // Both overlap: the booking stays when the hold runs out.
+    let both = create_bookable_resource(&client).await;
+    write(hold(both, 1000, 1300).1).await;
+    write(book(both, 1300, 1500)).await;
+    assert_eq!(detail_of_refusal(both, 1200, 1400).await["blocked_by"], "booking");
+
+    // Two places, one booked and one held: the held one is what is missing.
+    let pair = create_bookable_resource(&client).await;
+    write(format!("UPDATE resources SET capacity = 2 WHERE id = '{pair}'")).await;
+    write(book(pair, 1200, 1400)).await;
+    write(hold(pair, 1200, 1400).1).await;
+    assert_eq!(detail_of_refusal(pair, 1200, 1400).await["blocked_by"], "hold");
+
+    // Closed time is nobody's hold or booking.
+    assert!(detail_of_refusal(both, 500, 700).await.get("blocked_by").is_none());
+}
+
 #[tokio::test]
 async fn several_holds_hold_and_commit_together_with_bound_parameters() {
     // MCP-K1 the way an SDK sends it: one prepared multi-row INSERT holds a kit across resources,
