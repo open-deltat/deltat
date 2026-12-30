@@ -85,13 +85,15 @@ pub(super) enum WalCommand {
     },
 }
 
-/// Faults a test can inject into the writer: a delay before each flush, and one failed flush. Also
-/// counts the flushes, so a test of how often a write waits for the disk needs no stopwatch.
+/// Faults a test can inject into the writer: a delay before each flush, a disk that keeps the thread
+/// waiting, and one failed flush. Also counts the flushes, so a test of how often a write waits for
+/// the disk needs no stopwatch.
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct WalFaults {
     pub(crate) flushes: std::sync::atomic::AtomicUsize,
     pub(crate) delay_ms: std::sync::atomic::AtomicU64,
+    pub(crate) disk_hangs_ms: std::sync::atomic::AtomicU64,
     pub(crate) fail_next_flush: std::sync::atomic::AtomicBool,
 }
 
@@ -207,7 +209,12 @@ impl Writer {
         });
         // Always flush, even after an append error, so partially buffered bytes don't leak into a
         // later write (the callers are told this flush failed).
-        let flushed = self.wal.flush_sync().inspect_err(|_| {
+        let flushed = wait_for_disk(|| {
+            #[cfg(test)]
+            std::thread::sleep(std::time::Duration::from_millis(self.faults.disk_hangs_ms.load(Ordering::Relaxed)));
+            self.wal.flush_sync()
+        })
+        .inspect_err(|_| {
             metrics::counter!(crate::observability::WAL_ERRORS_TOTAL, "kind" => "flush").increment(1);
         });
         appended.and(flushed)
@@ -247,7 +254,9 @@ impl Writer {
         // The rewrite and swap run inline in this single writer task, so every write on the
         // tenant queues behind this duration.
         let compact_start = std::time::Instant::now();
-        let result = Wal::write_compact_file(self.wal.path(), &events).and_then(|()| self.wal.swap_compact_file());
+        let result = wait_for_disk(|| {
+            Wal::write_compact_file(self.wal.path(), &events).and_then(|()| self.wal.swap_compact_file())
+        });
         metrics::histogram!(crate::observability::WAL_COMPACTION_DURATION_SECONDS)
             .record(compact_start.elapsed().as_secs_f64());
         // A successful swap replaces whatever tail a failed flush left, clearing the poisoned
@@ -256,6 +265,16 @@ impl Writer {
             wal_poisoned_gauge(&self.wal).set(0.0);
         }
         result
+    }
+}
+
+/// Run `work` without taking a worker thread from the reads: a server with one core has only one, and
+/// each write would stop every read for as long as the disk takes. A single-threaded runtime (most
+/// tests) has no other thread to hand over to.
+fn wait_for_disk<T>(work: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::current().runtime_flavor() {
+        tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(work),
+        _ => work(),
     }
 }
 
