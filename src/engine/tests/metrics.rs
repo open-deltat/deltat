@@ -144,7 +144,7 @@ fn gc_counter_matches_collected_return() {
             engine.add_rule(Ulid::new(), rid, Span::new(1000, 50000), false).await.unwrap();
             engine.confirm_booking(Ulid::new(), rid, Span::new(1000, 2000), None).await.unwrap();
 
-            engine.gc_past_intervals(10_000, 5_000)
+            engine.gc_past_intervals(10_000, 5_000).await.unwrap()
         })
     });
 

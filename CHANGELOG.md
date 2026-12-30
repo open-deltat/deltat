@@ -44,6 +44,10 @@ All notable changes to deltat are documented here. The format follows
 - **A batch is no longer refused because of a full time it does not touch.** After a resource's capacity
   was lowered, a time could hold more than the new capacity. Several bookings or holds sent together
   were refused if such a time lay between two of them, although each was accepted on its own.
+- **An id used again after garbage collection no longer brings the old booking back.** Collecting a
+  long-past booking frees its id, but the log did not know. A restart before the next compaction
+  showed both the old and the new booking under one id. If a compaction was running at that moment,
+  the restart kept the old one and lost the new, and the new one's slot could be sold twice.
 - **A log compaction can no longer lose a new resource or bring back a deleted one.** A resource
   created or deleted in the instant between its disk write and its change in memory was missed when a
   compaction started right then. The running server still answered correctly; after the next restart

@@ -65,6 +65,10 @@ deleted one is acknowledged and then nowhere. `tests/deletion.rs` pins this per 
 A write moves from the second to the first only if a reader seeing it early can show **less**
 availability, never more. `tests/read_path.rs` pins both sides.
 
+Memory never changes without a record in the log, garbage collection included. An id freed only in
+memory can be used again, and a restart then brings the old entry back beside the new one. Collection
+is the one write that frees time on the early path: what it frees is long past.
+
 The first path is safe only because a failed flush **stops the tenant** (the WAL `Writer`): every
 later write and compaction is refused, so memory that ran ahead of the disk is never built on or
 written out, and the tenant manager rebuilds the tenant from its log on next use. Do not weaken

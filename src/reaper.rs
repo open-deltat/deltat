@@ -43,13 +43,16 @@ pub async fn run_gc(engine: Arc<Engine>, retention_ms: i64) {
             return;
         }
         let now = engine.now_ms();
-        let collected = engine.gc_past_intervals(now, retention_ms);
-        if collected > 0 {
-            info!("GC collected {collected} intervals");
-            match engine.compact_wal().await {
-                Ok(()) => info!("WAL compacted after GC"),
-                Err(e) => tracing::warn!("WAL compaction after GC failed: {e}"),
+        match engine.gc_past_intervals(now, retention_ms).await {
+            Ok(0) => {}
+            Ok(collected) => {
+                info!("GC collected {collected} intervals");
+                match engine.compact_wal().await {
+                    Ok(()) => info!("WAL compacted after GC"),
+                    Err(e) => tracing::warn!("WAL compaction after GC failed: {e}"),
+                }
             }
+            Err(e) => tracing::warn!("GC failed: {e}"),
         }
     }
 }

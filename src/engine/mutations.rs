@@ -957,24 +957,23 @@ impl Engine {
         expired
     }
 
-    /// Remove past bookings and expired holds older than `retention_ms`.
-    /// Rules are never collected. Skips locked resources (best-effort).
-    /// Returns count of collected intervals.
-    pub fn gc_past_intervals(&self, now: Ms, retention_ms: Ms) -> usize {
+    /// Remove past bookings and expired holds older than `retention_ms`, and return how many.
+    /// Rules are never collected. Listeners are not told: nothing they can still book changes.
+    ///
+    /// Each removal is written to the log, because it frees an id. Without the record, a restart would
+    /// bring the old booking back beside whatever has used its id since, and a compaction under way
+    /// would keep the old one and drop the new. The records are queued before memory changes and
+    /// waited for once, at the end; a write that uses a freed id is queued behind them.
+    pub async fn gc_past_intervals(&self, now: Ms, retention_ms: Ms) -> Result<usize, EngineError> {
         // retention_ms is operator-configured and unbounded, so subtract saturating: a huge
         // value floors the cutoff at i64::MIN (nothing is older) instead of underflowing.
         let cutoff = now.saturating_sub(retention_ms);
         let mut collected = 0usize;
+        let mut last_record = None;
 
         for rid in self.store.resource_ids() {
-            let rs = match self.store.get_resource(&rid) {
-                Some(rs) => rs,
-                None => continue,
-            };
-            let mut guard = match rs.try_write() {
-                Ok(g) => g,
-                Err(_) => continue,
-            };
+            // Refused only if the resource was deleted since the list was made.
+            let Ok(mut guard) = self.lock_resource(rid).await else { continue };
 
             // An allocation blocks [start, end + buffer_after) on both the read and the write
             // path, so dominance is decided on the buffered end: collecting on the raw end
@@ -982,29 +981,41 @@ impl Engine {
             // admission was rejecting (INV-02). Applied to holds too so the dominance rule
             // stays uniform; an expired hold's tail blocks nothing, the cost is only retention.
             let buffer = guard.buffer_after.unwrap_or(0);
-            let mut removed_ids = Vec::new();
-            guard.intervals.retain(|interval| {
-                let buffered_end = interval.span.end.saturating_add(buffer);
-                let dominated = match &interval.kind {
-                    IntervalKind::Booking { .. } => buffered_end < cutoff,
-                    IntervalKind::Hold { expires_at } => *expires_at <= now && buffered_end < cutoff,
-                    IntervalKind::NonBlocking | IntervalKind::Blocking => false,
-                };
-                if dominated {
-                    removed_ids.push(interval.id);
+            let removal = |interval: &Interval| {
+                let id = interval.id;
+                let dominated = interval.span.end.saturating_add(buffer) < cutoff;
+                match &interval.kind {
+                    IntervalKind::Booking { .. } if dominated => Some(Event::BookingCancelled { id, resource_id: rid }),
+                    IntervalKind::Hold { expires_at } if dominated && *expires_at <= now => {
+                        Some(Event::HoldReleased { id, resource_id: rid })
+                    }
+                    _ => None,
                 }
-                !dominated
-            });
-
-            for id in &removed_ids {
-                self.store.unmap_entity(id);
+            };
+            for event in guard.intervals.iter().filter_map(removal) {
+                let record = self
+                    .queue(|response| WalCommand::Append { event, announce: Vec::new(), response })
+                    .await?;
+                last_record = Some(record);
             }
-            collected += removed_ids.len();
+            // In one pass: applying the events one by one would move the rest of the list each time.
+            guard.intervals.retain(|interval| {
+                let removed = removal(interval).is_some();
+                if removed {
+                    self.store.unmap_entity(&interval.id);
+                    collected += 1;
+                }
+                !removed
+            });
         }
 
         metrics::counter!(crate::observability::GC_INTERVALS_COLLECTED_TOTAL)
             .increment(collected as u64);
-        collected
+        // The log is written in order and a failed flush stops it, so the last record stands for all.
+        if let Some(record) = last_record {
+            Self::durable(record).await?;
+        }
+        Ok(collected)
     }
 
     /// Compact the WAL by rewriting it with only the events needed to recreate the current state.
