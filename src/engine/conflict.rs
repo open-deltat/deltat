@@ -182,12 +182,10 @@ pub(crate) fn check_batch_capacity(
     now: Ms,
 ) -> Result<(), EngineError> {
     let buffer = rs.buffer_after.unwrap_or(0);
+    let members: Vec<Span> = spans.iter().map(|s| Span::new(s.start, s.end.saturating_add(buffer))).collect();
     // Empty batches have nothing to check; deriving the window also avoids an unreachable
     // arithmetic default for the bounds.
-    let (Some(lo), Some(hi)) = (
-        spans.iter().map(|s| s.start).min(),
-        spans.iter().map(|s| s.end.saturating_add(buffer)).max(),
-    ) else {
+    let (Some(lo), Some(hi)) = (members.iter().map(|m| m.start).min(), members.iter().map(|m| m.end).max()) else {
         return Ok(());
     };
     let window = Span::new(lo.saturating_sub(buffer).max(0), hi);
@@ -195,15 +193,17 @@ pub(crate) fn check_batch_capacity(
     // Combine already-committed active allocations (buffer-extended) with all batch members,
     // then look for any region where the concurrent count EXCEEDS capacity (>= capacity + 1).
     let mut allocs = collect_active_allocs_with_buffer(rs, &window, now, buffer, None);
-    for s in spans {
-        allocs.push(Span::new(s.start, s.end.saturating_add(buffer)));
-    }
+    allocs.extend_from_slice(&members);
     allocs.sort_by_key(|s| s.start);
 
     // Saturating: capacity is untrusted, and u32::MAX + 1 would panic under overflow-checks.
     // At the saturated value the threshold is unreachable (alloc counts are batch-bounded), so
     // a u32::MAX-capacity resource correctly never rejects on concurrency.
-    if !compute_saturated_spans(&allocs, rs.capacity.saturating_add(1)).is_empty() {
+    //
+    // Only where a member lies: time between two members can already be past a capacity that was
+    // lowered since, and the batch adds nothing to it.
+    let overfull = compute_saturated_spans(&allocs, rs.capacity.saturating_add(1));
+    if overfull.iter().any(|span| members.iter().any(|m| m.overlaps(span))) {
         return Err(EngineError::CapacityExceeded(rs.capacity));
     }
     Ok(())
