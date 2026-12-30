@@ -424,7 +424,7 @@ fn availability_never_panics_on_arbitrary_query_bounds() {
 
 #[test]
 fn engine_never_exceeds_capacity_through_command_path() {
-    // INV-01 through the real mutation path (the spec's pending TEST-02, focused form): apply an
+    // INV-01 through the real mutation path (TEST-02 in its focused form): apply an
     // arbitrary booking sequence to a capacity-K resource. The engine accepts some and rejects any
     // that would breach capacity, so no instant may end up with more than K active bookings.
     let rt = tokio::runtime::Builder::new_current_thread()

@@ -99,6 +99,7 @@ The full list with reasoning is in `docs/AUDIT-2026-08-26.md` under "Do not re-l
 ```sh
 cargo test --lib                   # unit suite
 cargo test --test listen_notify    # plus extended_query, auth_isolation
+PROPTEST_CASES=20000 cargo test --release --lib whole_tenant   # soak, about a minute: after any change to a write path
 cargo clippy --all-targets -- -D warnings
 sh scripts/check-all.sh            # every enforced principle
 cargo bench --bench stress         # not gated in CI (TEST-11); phase 3 is reads beside writers on one resource

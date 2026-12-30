@@ -18,6 +18,9 @@ All notable changes to deltat are documented here. The format follows
   before there is no DETAIL at all when a booking is in the way and nothing else is free, for
   multi-row writes, and for a commit on a resource that has a parent or no opening hours of its own,
   so a missing DETAIL does not tell which one it was.
+- **A test that compares a whole tenant with a simple model** through random sequences of every write,
+  clock steps, compactions and restarts, with writes that overlap. It found three of the bugs fixed
+  below, and a normal run takes about two seconds.
 
 ### Changed
 - **Loading many resources or rules in one statement waits for the disk once**, instead of once per

@@ -23,3 +23,4 @@ mod queries;
 mod read_path;
 mod verticals;
 mod wal_durability;
+mod whole_tenant;
