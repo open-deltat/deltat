@@ -942,6 +942,12 @@ impl Engine {
         // Open the recording window BEFORE snapshotting: a mutation acked while the snapshot loop
         // runs lands in the old file the swap replaces, so the writer must capture it and carry it
         // into the compacted file, or the acknowledged write is erased (see WalCommand::CompactBegin).
+        //
+        // Opened under topology_lock, which create and delete hold from their append until memory
+        // has the change. One caught in between would be on disk before the window and in neither
+        // the recording nor the snapshot, so the swap would lose a create or undo a delete. Held
+        // only for this step: creates during the snapshot are recorded and must not wait for it.
+        let topology = self.topology_lock.lock().await;
         let (begin_tx, begin_rx) = oneshot::channel();
         self.wal_tx
             .send(WalCommand::CompactBegin { response: begin_tx })
@@ -950,6 +956,7 @@ impl Engine {
         begin_rx
             .await
             .map_err(|_| EngineError::WalError("WAL writer dropped response".into()))?;
+        drop(topology);
 
         // Snapshot each resource under an awaited read lock. A resource mid-mutation holds its
         // write lock across an awaited WAL append, so try_read would fail; unwrapping it panics

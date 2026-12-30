@@ -174,6 +174,69 @@ async fn resource_created_during_compaction_window_survives_replay() {
     );
 }
 
+/// Runs a compaction that starts while a create or delete is between "on disk" and "in memory", and
+/// returns the resources a restart then finds. `finish` is the in-memory half of that mutation.
+///
+/// The mutation is written out by hand because its gap is a few microseconds wide: nothing inside
+/// `create_resource` can be paused there from a test.
+async fn resources_after_compacting_mid_mutation(
+    wal_name: &str,
+    existing: &[Ulid],
+    event: Event,
+    finish: impl FnOnce(&Engine),
+) -> Vec<Ulid> {
+    let path = test_wal_path(wal_name);
+    let engine = Arc::new(Engine::new(path.clone(), Arc::new(NotifyHub::new())).unwrap());
+    for id in existing {
+        engine.create_resource(*id, None, None, 1, None).await.unwrap();
+    }
+
+    let topology = engine.topology_lock.lock().await;
+    engine.wal_append(&event).await.unwrap();
+    let compactor = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.compact_wal().await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    finish(&engine);
+    drop(topology);
+    compactor.await.unwrap().unwrap();
+
+    drop(engine);
+    Engine::new(path, Arc::new(NotifyHub::new())).unwrap().store.resource_ids()
+}
+
+#[tokio::test]
+async fn a_create_on_disk_but_not_yet_in_memory_survives_compaction() {
+    let id = Ulid::new();
+    let event = Event::ResourceCreated { id, parent_id: None, name: None, capacity: 1, buffer_after: None };
+
+    let found = resources_after_compacting_mid_mutation("compact_mid_create.wal", &[], event, |engine| {
+        let state = ResourceState::new(id, None, None, 1, None);
+        engine.store.insert_resource(id, Arc::new(RwLock::new(state)));
+    })
+    .await;
+
+    assert_eq!(found, vec![id], "an acknowledged resource must survive the log rewrite");
+}
+
+#[tokio::test]
+async fn a_delete_on_disk_but_not_yet_in_memory_stays_deleted_after_compaction() {
+    let id = Ulid::new();
+
+    let found = resources_after_compacting_mid_mutation(
+        "compact_mid_delete.wal",
+        &[id],
+        Event::ResourceDeleted { id },
+        |engine| {
+            engine.store.remove_resource(&id);
+        },
+    )
+    .await;
+
+    assert!(found.is_empty(), "a deleted resource came back from the log rewrite");
+}
+
 #[tokio::test]
 async fn booking_acked_during_compaction_window_survives_replay_exactly_once() {
     // Same stall as above, but for a lock-holding mutation on an already-live resource. Whether

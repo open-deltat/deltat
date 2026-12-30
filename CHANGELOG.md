@@ -6,6 +6,13 @@ All notable changes to deltat are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- **A log compaction can no longer lose a new resource or bring back a deleted one.** A resource
+  created or deleted in the instant between its disk write and its change in memory was missed when a
+  compaction started right then. The running server still answered correctly; after the next restart
+  the new resource was gone, with every rule, hold and booking on it, or the deleted one was back. The
+  window was microseconds wide.
+
 ### Security
 - **Dependencies updated past known advisories** (`cargo update`, no `Cargo.toml` change). The
   ones on deltat's serving path: rustls 0.23.36 to 0.23.49 (TLS 1.3 messages accepted across

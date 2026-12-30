@@ -73,7 +73,8 @@ pub(super) enum WalCommand {
     /// already be captured in the snapshot (its resource was snapshotted after the apply), so
     /// the handler drops recorded additions whose id the snapshot carries. Interval mutations
     /// acked before this command are always in the snapshot: each queues its record and applies
-    /// it under the resource write lock, and the snapshot read waits on that lock.
+    /// it under the resource write lock, and the snapshot read waits on that lock. Creates and
+    /// deletes are too: `compact_wal` sends this under `topology_lock`, which they hold until applied.
     /// Begin/Compact pairs never interleave: `compact_wal` serializes under `compact_lock`.
     CompactBegin {
         response: oneshot::Sender<()>,
@@ -373,9 +374,10 @@ pub struct Engine {
     /// lock-free and their WAL fsync sits between check and index update, so an unserialized
     /// create(child, parent=P)/delete(P) pair could both succeed and durably orphan the child
     /// (every availability query on it then errors NotFound(P)); the same window let duplicate-id
-    /// creates both pass the AlreadyExists check. Only create/delete take this lock, and no
-    /// caller holds a resource guard while acquiring it, so it cannot deadlock with the
-    /// per-resource locks. DDL is rare; serializing it through the fsync is cheap.
+    /// creates both pass the AlreadyExists check. `compact_wal` takes it too, only while it opens
+    /// its recording window, so no create or delete can straddle that moment. No caller holds a
+    /// resource guard while acquiring it, so it cannot deadlock with the per-resource locks. DDL is
+    /// rare; serializing it through the fsync is cheap.
     pub(super) topology_lock: tokio::sync::Mutex<()>,
     /// Set by the WAL writer when a flush fails; the tenant then refuses writes until the tenant
     /// manager rebuilds it from its log (see `Writer`).
