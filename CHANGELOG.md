@@ -22,6 +22,12 @@ All notable changes to deltat are documented here. The format follows
   process-default `ServerConfig::builder()`. It is the same provider and the same protocol
   versions (TLS 1.3 and 1.2) as before.
 
+### Fixed
+- **INSERT replies carry the command tag Postgres sends**, `INSERT 0 <rows>`. They said
+  `INSERT <rows>`, so `psql` printed `could not interpret result from server` after every INSERT
+  and psycopg reported a `rowcount` of -1, although the row was written. UPDATE and DELETE replies
+  are unchanged.
+
 ## [0.5.0] - 2026-10-04
 
 The WAL format is unchanged (still 2), so 0.4.0 can read what this release writes and rolling

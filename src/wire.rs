@@ -238,12 +238,12 @@ impl DeltaTHandler {
                 engine
                     .create_resource(id, parent_id, name, capacity, buffer_after)
                     .await?;
-                Ok(vec![Response::Execution(Tag::new("INSERT").with_rows(1))])
+                Ok(vec![Response::Execution(insert_tag(1))])
             }
             Command::BatchInsertResources { resources } => {
                 let count = resources.len();
                 engine.batch_create_resources(resources).await?;
-                Ok(vec![Response::Execution(Tag::new("INSERT").with_rows(count))])
+                Ok(vec![Response::Execution(insert_tag(count))])
             }
             Command::DeleteResource { id } => {
                 engine.delete_resource(id).await?;
@@ -260,7 +260,7 @@ impl DeltaTHandler {
                 engine
                     .add_rule(id, resource_id, span, blocking)
                     .await?;
-                Ok(vec![Response::Execution(Tag::new("INSERT").with_rows(1))])
+                Ok(vec![Response::Execution(insert_tag(1))])
             }
             Command::BatchInsertRules { rules } => {
                 let count = rules.len();
@@ -273,7 +273,7 @@ impl DeltaTHandler {
                     })
                     .collect::<PgWireResult<Vec<_>>>()?;
                 engine.batch_add_rules(batch).await?;
-                Ok(vec![Response::Execution(Tag::new("INSERT").with_rows(count))])
+                Ok(vec![Response::Execution(insert_tag(count))])
             }
             Command::DeleteRule { id } => {
                 engine.remove_rule(id).await?;
@@ -291,7 +291,7 @@ impl DeltaTHandler {
                     .place_hold_offering(id, resource_id, span, expires_at, self.counter_offer_limit)
                     .await
                     .map_err(|r| refused(r, resource_id))?;
-                Ok(vec![Response::Execution(Tag::new("INSERT").with_rows(1))])
+                Ok(vec![Response::Execution(insert_tag(1))])
             }
             Command::DeleteHold { id } => {
                 engine.release_hold(id).await?;
@@ -316,7 +316,7 @@ impl DeltaTHandler {
                     .confirm_booking_offering(id, resource_id, span, label, self.counter_offer_limit)
                     .await
                     .map_err(|r| refused(r, resource_id))?;
-                Ok(vec![Response::Execution(Tag::new("INSERT").with_rows(1))])
+                Ok(vec![Response::Execution(insert_tag(1))])
             }
             Command::BatchInsertBookings { bookings } => {
                 let count = bookings.len();
@@ -331,7 +331,7 @@ impl DeltaTHandler {
                 engine
                     .batch_confirm_bookings(batch)
                     .await?;
-                Ok(vec![Response::Execution(Tag::new("INSERT").with_rows(count))])
+                Ok(vec![Response::Execution(insert_tag(count))])
             }
             Command::BatchInsertHolds { holds } => {
                 let count = holds.len();
@@ -344,7 +344,7 @@ impl DeltaTHandler {
                     })
                     .collect::<PgWireResult<Vec<_>>>()?;
                 engine.batch_place_holds(batch).await?;
-                Ok(vec![Response::Execution(Tag::new("INSERT").with_rows(count))])
+                Ok(vec![Response::Execution(insert_tag(count))])
             }
             Command::CommitHolds { commits } => {
                 // An INSERT of bookings, so the tag counts bookings created, as a batch booking's does.
@@ -353,7 +353,7 @@ impl DeltaTHandler {
                     .commit_holds_offering(commits, self.counter_offer_limit)
                     .await
                     .map_err(refused_commit)?;
-                Ok(vec![Response::Execution(Tag::new("INSERT").with_rows(count))])
+                Ok(vec![Response::Execution(insert_tag(count))])
             }
             Command::DeleteBooking { id } => {
                 engine.cancel_booking(id).await?;
@@ -1405,6 +1405,12 @@ fn record_slow_query(command: &'static str, tenant: &str, elapsed: Duration, thr
     metrics::counter!(crate::observability::SLOW_QUERIES_TOTAL, "command" => command).increment(1);
 }
 
+/// `INSERT 0 <rows>`. The 0 is where Postgres once sent the new row's oid; it now always sends 0,
+/// and libpq clients such as psql reject an INSERT tag without it.
+fn insert_tag(rows: usize) -> Tag {
+    Tag::new("INSERT").with_oid(0).with_rows(rows)
+}
+
 /// Reject an invalid time range from untrusted SQL input cleanly, instead of letting
 /// `Span::new` panic the connection task (SQLSTATE 22007 = invalid_datetime_format).
 fn span_err(msg: &'static str) -> PgWireError {
@@ -1434,6 +1440,7 @@ fn sql_err(e: crate::sql::SqlError) -> PgWireError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pgwire::messages::response::CommandComplete;
 
     // ── forward_resource_events ──────────────────────────────────
 
@@ -1995,6 +2002,71 @@ mod tests {
 
         let sub_cmd = rx.try_recv().unwrap();
         assert!(matches!(sub_cmd, SubscriptionCommand::UnsubscribeAll));
+    }
+
+    // ── command tags ─────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn write_replies_carry_the_command_tags_postgres_sends() {
+        // Compared as the string that goes on the wire: libpq parses it and rejects an INSERT tag
+        // without the oid field, while tokio-postgres reads only the last word and hides the
+        // difference.
+        let (handler, _rx, engine) = setup_handler_with_subs();
+        let [room, ruled, r3, h1, h2, h3, h4, b1, b2, b3, b4, b5, b6, u1, u2, u3] =
+            std::array::from_fn(|_| Ulid::new());
+        let expires = crate::clock::now_ms() + 60_000;
+
+        let cases = [
+            (format!("INSERT INTO resources (id) VALUES ('{room}')"), "INSERT 0 1"),
+            (format!("INSERT INTO resources (id) VALUES ('{ruled}'), ('{r3}')"), "INSERT 0 2"),
+            (
+                format!(r#"INSERT INTO rules (id, resource_id, start, "end", blocking) VALUES ('{u1}', '{ruled}', 0, 1000, false)"#),
+                "INSERT 0 1",
+            ),
+            (
+                format!(
+                    r#"INSERT INTO rules (id, resource_id, start, "end", blocking) VALUES ('{u2}', '{ruled}', 2000, 3000, false), ('{u3}', '{ruled}', 4000, 5000, false)"#
+                ),
+                "INSERT 0 2",
+            ),
+            (
+                format!(r#"INSERT INTO holds (id, resource_id, start, "end", expires_at) VALUES ('{h1}', '{room}', 1000, 2000, {expires})"#),
+                "INSERT 0 1",
+            ),
+            (
+                format!(
+                    r#"INSERT INTO holds (id, resource_id, start, "end", expires_at) VALUES ('{h2}', '{room}', 2000, 3000, {expires}), ('{h3}', '{room}', 3000, 4000, {expires}), ('{h4}', '{room}', 4000, 5000, {expires})"#
+                ),
+                "INSERT 0 3",
+            ),
+            (
+                format!(r#"INSERT INTO bookings (id, resource_id, start, "end") VALUES ('{b1}', '{room}', 5000, 6000)"#),
+                "INSERT 0 1",
+            ),
+            (
+                format!(
+                    r#"INSERT INTO bookings (id, resource_id, start, "end") VALUES ('{b2}', '{room}', 6000, 7000), ('{b3}', '{room}', 7000, 8000)"#
+                ),
+                "INSERT 0 2",
+            ),
+            (
+                format!("INSERT INTO bookings (id, hold_id) VALUES ('{b4}', '{h1}'), ('{b5}', '{h2}')"),
+                "INSERT 0 2",
+            ),
+            // Only INSERT has the oid field.
+            (format!("UPDATE holds SET booking_id = '{b6}' WHERE id = '{h3}'"), "UPDATE 1"),
+            (format!("DELETE FROM holds WHERE id = '{h4}'"), "DELETE 1"),
+        ];
+
+        let mut sent = Vec::new();
+        for (sql, _) in &cases {
+            let mut responses = handler.run_statement(&engine, "test", sql).await.unwrap();
+            match responses.pop() {
+                Some(Response::Execution(tag)) => sent.push((sql.clone(), CommandComplete::from(tag).tag)),
+                other => panic!("expected Execution for {sql}, got {other:?}"),
+            }
+        }
+        assert_eq!(sent, cases.map(|(sql, tag)| (sql, tag.to_string())));
     }
 
     // ── execute_command: CommitHold ──────────────────────────────
