@@ -6,6 +6,15 @@ All notable changes to deltat are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- **The DETAIL of a refused hold or booking now says what is in the way**: `"blocked_by": "hold"` or
+  `"booking"`. A hold runs out, so waiting can help; a booking does not. It names no id, owner or
+  expiry. When a hold is in the way, DETAIL is sent even if there is no other time to offer. The
+  payload is still version 1, and the field is absent when the calendar is closed for that time. As
+  before there is no DETAIL at all when a booking is in the way and nothing else is free, for
+  multi-row writes, and for a commit on a resource that has a parent or no opening hours of its own,
+  so a missing DETAIL does not tell which one it was.
+
 ### Changed
 - **Loading many resources or rules in one statement waits for the disk once**, instead of once per
   row. 1,000 rows took 3.0 s and now take about 10 ms (measured on an M3 Pro's SSD).

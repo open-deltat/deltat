@@ -348,6 +348,32 @@ async fn a_lost_single_commit_is_offered_alternatives_and_a_lost_kit_is_not() {
     assert!(kit.offer.is_none(), "a kit is never offered a per-resource guess");
 }
 
+/// The hold was there first and the owner closed the time afterwards. "Wait for the hold" would be
+/// wrong advice: the time stays closed when it ends.
+#[tokio::test]
+async fn closed_time_with_a_hold_on_it_does_not_name_the_hold() {
+    let engine = Engine::new(test_wal_path("offer_closed_hold.wal"), Arc::new(NotifyHub::new())).unwrap();
+    let rid = Ulid::new();
+    engine.create_resource(rid, None, None, 1, None).await.unwrap();
+    engine.add_rule(Ulid::new(), rid, Span::new(9 * H, 17 * H), false).await.unwrap();
+    let wanted = Span::new(10 * H, 11 * H);
+    engine.place_hold(Ulid::new(), rid, wanted, engine.now_ms() + H).await.unwrap();
+    let attempt = async || {
+        engine
+            .place_hold_offering(Ulid::new(), rid, wanted, engine.now_ms() + H, COUNTER_OFFER_MAX)
+            .await
+            .expect_err("the time is taken")
+    };
+
+    let taken = attempt().await;
+    assert_eq!(taken.offer.and_then(|o| o.blocked_by), Some(Blocker::Hold));
+
+    engine.add_rule(Ulid::new(), rid, wanted, true).await.unwrap();
+    let closed = attempt().await;
+    assert!(matches!(closed.error, EngineError::ClosedBySchedule { .. }), "got {:?}", closed.error);
+    assert_eq!(closed.offer.expect("other times are offered").blocked_by, None);
+}
+
 /// Refusing an expired hold must not be a dead end: when nobody took the span, the caller learns in
 /// the same reply that a new hold on the very same time would work.
 #[tokio::test]
@@ -378,10 +404,14 @@ async fn an_expired_hold_on_a_free_span_is_offered_that_span_again() {
     engine.place_hold(again, rid, wanted, H).await.expect("the offer is one the write path accepts");
     engine.release_hold(again).await.unwrap();
 
-    // The owner closed that time while the hold was running, so asking for it again cannot work.
+    // The owner closed that time while the hold was running, so asking for it again cannot work, not
+    // even once a second hold on it ends.
+    engine.place_hold(Ulid::new(), rid, wanted, H).await.unwrap();
+    assert_eq!(offer_after_commit().await.blocked_by, Some(Blocker::Hold));
     engine.add_rule(Ulid::new(), rid, wanted, true).await.unwrap();
     let offer = offer_after_commit().await;
     assert!(!offer.open);
+    assert_eq!(offer.blocked_by, None);
     assert_eq!(offer.alternatives, vec![Span::new(11 * H, 12 * H)]);
 }
 
