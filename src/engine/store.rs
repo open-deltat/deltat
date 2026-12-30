@@ -64,9 +64,17 @@ impl InMemoryStore {
         self.resources.insert(id, state);
     }
 
-    pub fn remove_resource(&self, id: &Ulid) -> Option<(Ulid, SharedResourceState)> {
-        self.parents.remove(id);
-        self.resources.remove(id)
+    /// Take a resource out of every index, with everything on it: an id left behind would resolve to a
+    /// resource that is gone, and could never be used again.
+    pub fn remove_resource(&self, rs: &ResourceState) {
+        for interval in &rs.intervals {
+            self.unmap_entity(&interval.id);
+        }
+        if let Some(pid) = rs.parent_id {
+            self.remove_child(&pid, &rs.id);
+        }
+        self.parents.remove(&rs.id);
+        self.resources.remove(&rs.id);
     }
 
     /// The parent of `child`, read lock-free. `None` for a root (or unknown) resource.

@@ -229,7 +229,7 @@ async fn a_delete_on_disk_but_not_yet_in_memory_stays_deleted_after_compaction()
         &[id],
         Event::ResourceDeleted { id },
         |engine| {
-            engine.store.remove_resource(&id);
+            engine.store.remove_resource(&ResourceState::new(id, None, None, 1, None));
         },
     )
     .await;
