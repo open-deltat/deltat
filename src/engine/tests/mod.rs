@@ -10,6 +10,7 @@ mod compaction_merge;
 mod conflicts;
 mod counter_offer;
 mod deletion;
+mod entity_ids;
 mod gc;
 mod hardening;
 mod hierarchy;
