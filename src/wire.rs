@@ -1358,7 +1358,7 @@ fn engine_err(
             deltat: 1,
             kind: e.kind(),
             sqlstate: e.sqlstate(),
-            retry_same_span: e.is_retryable(),
+            retry_same_span: e.span_can_still_be_won(),
             reserved: false,
             as_of: offer.as_of,
             resource_id: resource_id.map(|r| r.to_string()),

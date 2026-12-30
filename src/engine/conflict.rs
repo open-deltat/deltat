@@ -108,6 +108,14 @@ pub(crate) fn check_rules_admit(
     Ok(())
 }
 
+/// AVAIL-11 at commit: the same `expires_at <= now` line the conflict and availability sweeps draw.
+pub(crate) fn check_hold_live(hold: &Interval, now: Ms) -> Result<(), EngineError> {
+    match hold.kind {
+        IntervalKind::Hold { expires_at } if expires_at <= now => Err(EngineError::HoldExpired(hold.id)),
+        _ => Ok(()),
+    }
+}
+
 /// Conflict check that ignores one allocation by id. Used by `commit_hold`: a hold being converted
 /// into a booking on the same span must not conflict with *itself* (it is the caller's own
 /// reservation), while still rejecting any other allocation on the span.
