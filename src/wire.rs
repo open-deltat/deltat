@@ -489,44 +489,18 @@ impl DeltaTHandler {
                 }))
             }
             Command::SelectBookings { resource_id, filters } => {
-                let bookings = engine.get_bookings(resource_id, &filters).await?;
-                Ok(encode_rows(Arc::new(bookings_schema()), bookings, |e, b| {
-                    e.encode_field(&b.id.to_string())?;
-                    e.encode_field(&b.resource_id.to_string())?;
-                    e.encode_field(&b.start)?;
-                    e.encode_field(&b.end)?;
-                    e.encode_field(&b.label)
-                }))
+                Ok(encode_bookings(engine.get_bookings(resource_id, &filters).await?))
             }
             Command::SelectHolds { resource_id, filters } => {
-                let holds = engine.get_holds(resource_id, &filters).await?;
-                Ok(encode_rows(Arc::new(holds_schema()), holds, |e, h| {
-                    e.encode_field(&h.id.to_string())?;
-                    e.encode_field(&h.resource_id.to_string())?;
-                    e.encode_field(&h.start)?;
-                    e.encode_field(&h.end)?;
-                    e.encode_field(&h.expires_at)
-                }))
+                Ok(encode_holds(engine.get_holds(resource_id, &filters).await?))
             }
+            Command::SelectBooking { id } => Ok(encode_bookings(engine.get_booking(id).await.into_iter().collect())),
+            Command::SelectHold { id } => Ok(encode_holds(engine.get_hold(id).await.into_iter().collect())),
             Command::SelectBookingsMulti { resource_ids, filters } => {
-                let bookings = engine.get_bookings_multi(&resource_ids, &filters).await?;
-                Ok(encode_rows(Arc::new(bookings_schema()), bookings, |e, b| {
-                    e.encode_field(&b.id.to_string())?;
-                    e.encode_field(&b.resource_id.to_string())?;
-                    e.encode_field(&b.start)?;
-                    e.encode_field(&b.end)?;
-                    e.encode_field(&b.label)
-                }))
+                Ok(encode_bookings(engine.get_bookings_multi(&resource_ids, &filters).await?))
             }
             Command::SelectHoldsMulti { resource_ids, filters } => {
-                let holds = engine.get_holds_multi(&resource_ids, &filters).await?;
-                Ok(encode_rows(Arc::new(holds_schema()), holds, |e, h| {
-                    e.encode_field(&h.id.to_string())?;
-                    e.encode_field(&h.resource_id.to_string())?;
-                    e.encode_field(&h.start)?;
-                    e.encode_field(&h.end)?;
-                    e.encode_field(&h.expires_at)
-                }))
+                Ok(encode_holds(engine.get_holds_multi(&resource_ids, &filters).await?))
             }
             Command::Listen { channel } => {
                 let resource_id = Self::parse_channel_resource_id(&channel)?;
@@ -603,6 +577,26 @@ fn encode_rows<T>(
         })
         .collect();
     vec![Response::Query(QueryResponse::new(schema, stream::iter(rows)))]
+}
+
+fn encode_bookings(bookings: Vec<BookingInfo>) -> Vec<Response> {
+    encode_rows(Arc::new(bookings_schema()), bookings, |e, b| {
+        e.encode_field(&b.id.to_string())?;
+        e.encode_field(&b.resource_id.to_string())?;
+        e.encode_field(&b.start)?;
+        e.encode_field(&b.end)?;
+        e.encode_field(&b.label)
+    })
+}
+
+fn encode_holds(holds: Vec<HoldInfo>) -> Vec<Response> {
+    encode_rows(Arc::new(holds_schema()), holds, |e, h| {
+        e.encode_field(&h.id.to_string())?;
+        e.encode_field(&h.resource_id.to_string())?;
+        e.encode_field(&h.start)?;
+        e.encode_field(&h.end)?;
+        e.encode_field(&h.expires_at)
+    })
 }
 
 fn availability_schema() -> Vec<FieldInfo> {

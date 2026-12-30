@@ -7,6 +7,10 @@ All notable changes to deltat are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- **Look up one hold or booking by its id**: `SELECT * FROM holds WHERE id = '…'` and the same for
+  `bookings` return one row or none. A client whose commit was refused the second time it sent it can
+  now tell "the first one booked it" from "the hold ran out" without knowing the resource. The id must
+  be the only condition; combined with another it is still refused.
 - **The DETAIL of a refused hold or booking now says what is in the way**: `"blocked_by": "hold"` or
   `"booking"`. A hold runs out, so waiting can help; a booking does not. It names no id, owner or
   expiry. When a hold is in the way, DETAIL is sent even if there is no other time to offer. The

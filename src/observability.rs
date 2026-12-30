@@ -213,6 +213,8 @@ pub fn command_label(cmd: &Command) -> &'static str {
         Command::SelectRules { .. } => "select_rules",
         Command::SelectBookings { .. } => "select_bookings",
         Command::SelectHolds { .. } => "select_holds",
+        Command::SelectBooking { .. } => "select_booking",
+        Command::SelectHold { .. } => "select_hold",
         Command::SelectAvailability { .. } => "select_availability",
         Command::SelectMultiAvailability { .. } => "select_multi_availability",
         Command::SelectAvailabilityMulti { .. } => "select_availability_multi",

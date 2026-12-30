@@ -14,6 +14,32 @@ use crate::model::*;
 use super::availability::{availability, merge_overlapping};
 use super::{Engine, EngineError};
 
+fn booking_info(resource_id: Ulid, interval: &Interval) -> Option<BookingInfo> {
+    let IntervalKind::Booking { label } = &interval.kind else {
+        return None;
+    };
+    Some(BookingInfo {
+        id: interval.id,
+        resource_id,
+        start: interval.span.start,
+        end: interval.span.end,
+        label: label.clone(),
+    })
+}
+
+fn hold_info(resource_id: Ulid, interval: &Interval) -> Option<HoldInfo> {
+    let IntervalKind::Hold { expires_at } = interval.kind else {
+        return None;
+    };
+    Some(HoldInfo {
+        id: interval.id,
+        resource_id,
+        start: interval.span.start,
+        end: interval.span.end,
+        expires_at,
+    })
+}
+
 impl Engine {
     /// Walk up from a resource collecting inherited rules from ancestors.
     ///
@@ -301,17 +327,27 @@ impl Engine {
             .intervals
             .iter()
             .filter(|i| span_filters_match(filters, i.span.start, i.span.end))
-            .filter_map(|i| match &i.kind {
-                IntervalKind::Booking { label } => Some(BookingInfo {
-                    id: i.id,
-                    resource_id,
-                    start: i.span.start,
-                    end: i.span.end,
-                    label: label.clone(),
-                }),
-                _ => None,
-            })
+            .filter_map(|i| booking_info(resource_id, i))
             .collect())
+    }
+
+    /// The booking with this id, on whichever resource it sits. `None` for an id that is unknown or
+    /// belongs to a hold or a rule.
+    pub async fn get_booking(&self, id: Ulid) -> Option<BookingInfo> {
+        self.find_interval(id, booking_info).await
+    }
+
+    /// `get_booking` for a hold. Like every read of holds it includes one that has run out and is
+    /// not swept yet; `expires_at` tells.
+    pub async fn get_hold(&self, id: Ulid) -> Option<HoldInfo> {
+        self.find_interval(id, hold_info).await
+    }
+
+    async fn find_interval<T>(&self, id: Ulid, read: impl Fn(Ulid, &Interval) -> Option<T>) -> Option<T> {
+        let resource_id = self.get_resource_for_entity(&id)?;
+        let rs = self.get_resource(&resource_id)?;
+        let guard = rs.read().await;
+        guard.intervals.iter().find(|i| i.id == id).and_then(|i| read(resource_id, i))
     }
 
     pub async fn get_holds(
@@ -328,16 +364,7 @@ impl Engine {
             .intervals
             .iter()
             .filter(|i| span_filters_match(filters, i.span.start, i.span.end))
-            .filter_map(|i| match &i.kind {
-                IntervalKind::Hold { expires_at } => Some(HoldInfo {
-                    id: i.id,
-                    resource_id,
-                    start: i.span.start,
-                    end: i.span.end,
-                    expires_at: *expires_at,
-                }),
-                _ => None,
-            })
+            .filter_map(|i| hold_info(resource_id, i))
             .collect())
     }
 
