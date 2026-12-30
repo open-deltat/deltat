@@ -797,14 +797,15 @@ impl Engine {
         }
 
         let locked = self.lock_resources(by_resource.keys().copied()).await?;
-        if locked.values().any(|g| g.intervals.len() >= MAX_INTERVALS_PER_RESOURCE) {
-            return Err(EngineError::LimitExceeded("too many intervals on resource"));
-        }
 
         // Under the guards so concurrent retries serialise, and before anything is applied so the
-        // batch stays all-or-nothing.
+        // batch stays all-or-nothing. First of all, so that a retry on a nearly full resource hears
+        // that it already went through.
         for (id, ..) in members {
             self.reject_reused_id(*id)?;
+        }
+        if locked.iter().any(|(rid, guard)| guard.intervals.len() + by_resource[rid].len() > MAX_INTERVALS_PER_RESOURCE) {
+            return Err(EngineError::LimitExceeded("too many intervals on resource"));
         }
 
         // Validate all members against current state + intra-batch.

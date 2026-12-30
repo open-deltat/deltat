@@ -38,6 +38,9 @@ All notable changes to deltat are documented here. The format follows
 - **One id can no longer end up on two resources.** Two writes with the same id for a rule, hold or
   booking, sent at the same moment to different resources, could both be answered OK. Cancelling or
   removing by that id then reached only one of the two. The second is now refused as already existing.
+- **A batch of bookings or holds counts in full against a resource's limit.** Only a resource that was
+  already full refused a batch, so one batch could go up to 999 entries past the limit. A repeated
+  batch on a full resource now hears that it already went through, not that the resource is full.
 - **A log compaction can no longer lose a new resource or bring back a deleted one.** A resource
   created or deleted in the instant between its disk write and its change in memory was missed when a
   compaction started right then. The running server still answered correctly; after the next restart

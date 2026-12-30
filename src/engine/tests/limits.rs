@@ -216,6 +216,30 @@ async fn interval_limit_booking() {
     assert!(matches!(result, Err(EngineError::LimitExceeded("too many intervals on resource"))));
 }
 
+/// A batch counts in full against the limit, for bookings and for holds.
+#[tokio::test]
+async fn a_batch_cannot_go_past_the_interval_limit() {
+    let engine = Engine::new(test_wal_path("limit_batch_intervals.wal"), Arc::new(NotifyHub::new())).unwrap();
+    let rid = Ulid::new();
+    engine.create_resource(rid, None, None, 1, None).await.unwrap();
+    let spans = |from: usize, to: usize| (from..to).map(|n| Span::new(n as i64 * 10, n as i64 * 10 + 5));
+    let bookings = |from, to| spans(from, to).map(|span| (Ulid::new(), rid, span, None)).collect::<Vec<_>>();
+    let (nearly, full) = (MAX_INTERVALS_PER_RESOURCE - 2, MAX_INTERVALS_PER_RESOURCE);
+    engine.batch_confirm_bookings(bookings(0, nearly)).await.unwrap();
+
+    let too_many_bookings = engine.batch_confirm_bookings(bookings(nearly, full + 1)).await;
+    let holds = spans(nearly, full + 1).map(|span| (Ulid::new(), rid, span, engine.now_ms() + H)).collect();
+    let too_many_holds = engine.batch_place_holds(holds).await;
+    for refused in [too_many_bookings, too_many_holds] {
+        assert!(matches!(refused, Err(EngineError::LimitExceeded("too many intervals on resource"))), "got {refused:?}");
+    }
+
+    let last = bookings(nearly, full);
+    engine.batch_confirm_bookings(last.clone()).await.expect("exactly the limit fits");
+    let repeated = engine.batch_confirm_bookings(last).await;
+    assert!(matches!(repeated, Err(EngineError::AlreadyExists(_))), "a repeat must hear that it went through: {repeated:?}");
+}
+
 #[tokio::test]
 async fn label_too_long() {
     let path = test_wal_path("limit_label.wal");
@@ -251,14 +275,16 @@ async fn batch_at_limit() {
     let path = test_wal_path("limit_batch_ok.wal");
     let notify = Arc::new(NotifyHub::new());
     let engine = Engine::new(path, notify).unwrap();
-    let rid = Ulid::new();
-    engine.create_resource(rid, None, None, (MAX_BATCH_SIZE + 1) as u32, None).await.unwrap();
-    engine.add_rule(Ulid::new(), rid, Span::new(0, (MAX_BATCH_SIZE as i64 + 1) * 100), false).await.unwrap();
+    // Spread out, because a resource holds fewer intervals than a batch may carry.
+    let resources: Vec<Ulid> = (0..10).map(|_| Ulid::new()).collect();
+    for rid in &resources {
+        engine.create_resource(*rid, None, None, 1, None).await.unwrap();
+    }
 
     let bookings: Vec<_> = (0..MAX_BATCH_SIZE)
         .map(|i| {
             let start = (i as i64) * 100;
-            (Ulid::new(), rid, Span::new(start, start + 50), None)
+            (Ulid::new(), resources[i % resources.len()], Span::new(start, start + 50), None)
         })
         .collect();
     let result = engine.batch_confirm_bookings(bookings).await;
