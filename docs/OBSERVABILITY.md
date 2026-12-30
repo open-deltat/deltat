@@ -134,7 +134,7 @@ same answer forever; retrying a `58030` hammers a broken disk.
 |---|---|---|---|
 | `40001` | `conflict`, `capacity_exceeded` | Lost a race for the span, or capacity filled first | Yes: pick another span or retry |
 | `23505` | `already_exists` | Duplicate id | No |
-| `42704` | `not_found` | Referenced resource/rule/hold/booking does not exist | No |
+| `42704` | `not_found`, `hold_expired` | Referenced resource/rule/hold/booking does not exist, or the hold ran out before it was committed | No: for an expired hold, place a new one |
 | `23514` | `not_covered_by_parent`, `closed_by_schedule` | Allocation violates the parent's coverage or a blocking rule | No |
 | `23503` | `cycle_detected`, `has_children` | Resource-tree structure violation | No |
 | `54000` | `limit_exceeded` | A hard cap was hit (resources, intervals, query window, statement length) | No |

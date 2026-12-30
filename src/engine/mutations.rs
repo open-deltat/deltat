@@ -16,7 +16,7 @@ use crate::notify::{Ended, HoldEnd, Notice};
 
 use super::availability::subtract_intervals;
 use super::conflict::{
-    check_batch_capacity, check_no_conflict, check_no_conflict_excluding, check_rules_admit,
+    check_batch_capacity, check_hold_live, check_no_conflict, check_no_conflict_excluding, check_rules_admit,
     reject_repeats, validate_buffer, validate_capacity, validate_label, validate_span,
     validate_timestamp,
 };
@@ -535,13 +535,20 @@ impl Engine {
             let guard = &locked[&resource_id];
             // Checked under the lock: an id released, reaped or never a hold is NotFound here even
             // if it resolved above. The booking takes exactly the held span.
-            let span = find_interval_of_kind(guard, &hold_id, is_hold)?.span;
-            // Caller input, so the reuse hole of confirm_booking applies. Rejected before the
-            // append, so the hold survives and a retry with a fresh id still has something to commit.
-            self.reject_reused_id(booking_id)?;
-            // The batch's other holds stay counted, which is exact: each becomes a booking of the
-            // same span, so the load does not change.
-            if let Err(error) = check_no_conflict_excluding(guard, &span, now, Some(hold_id)) {
+            let hold = find_interval_of_kind(guard, &hold_id, is_hold)?;
+            let span = hold.span;
+            // Expiry first: the reaper sweeps every few seconds, and without this check a commit
+            // that beat the sweep booked with a hold that no longer counts (AVAIL-11).
+            // The booking id is caller input, so the reuse hole of confirm_booking applies. Rejected
+            // before the append, so the hold survives and a retry with a fresh id still has
+            // something to commit.
+            // The conflict check is not made redundant by the expiry check: a clock that steps back
+            // revives a hold whose span was sold meanwhile. The batch's other holds stay counted in
+            // it, which is exact: each becomes a booking of the same span, so the load does not change.
+            let admitted = check_hold_live(hold, now)
+                .and_then(|()| self.reject_reused_id(booking_id))
+                .and_then(|()| check_no_conflict_excluding(guard, &span, now, Some(hold_id)));
+            if let Err(error) = admitted {
                 let can_offer = guard.parent_id.is_none() && guard.has_non_blocking_rule();
                 let limit = if can_offer { offer_limit } else { 0 };
                 let window_end = offer_window(&span, limit).end;
