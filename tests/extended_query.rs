@@ -389,3 +389,70 @@ async fn several_holds_hold_and_commit_together_with_bound_parameters() {
         assert_eq!(rows[0].get(4), Some(label));
     }
 }
+
+/// A client that repeats a commit after a dropped connection may be refused because the first one
+/// booked, or because the hold ran out. It knows the ids it sent; one read by id settles which.
+#[tokio::test]
+async fn a_hold_and_its_booking_are_found_by_id_alone() {
+    let (addr, _tm) = start_test_server().await;
+    let client = connect(addr, "test").await;
+    let rid = create_bookable_resource(&client).await;
+    let (hold, booking, other) = (Ulid::new(), Ulid::new(), Ulid::new());
+    client
+        .batch_execute(&format!(
+            r#"INSERT INTO bookings (id, resource_id, start, "end") VALUES ('{other}', '{rid}', 1500, 2000)"#
+        ))
+        .await
+        .unwrap();
+    let find = async |table: &str, id: Ulid| {
+        // Prepared, so the announced columns are checked against the rows as well.
+        let statement = client.prepare(&format!("SELECT * FROM {table} WHERE id = $1")).await.unwrap();
+        let rows = client.query(&statement, &[&id.to_string()]).await.unwrap();
+        rows.iter().map(|r| (r.get::<_, String>("id"), r.get::<_, String>("resource_id"))).collect::<Vec<_>>()
+    };
+    let only = |id: Ulid| vec![(id.to_string(), rid.to_string())];
+
+    assert!(find("holds", hold).await.is_empty(), "nothing placed yet");
+    client
+        .batch_execute(&format!(
+            r#"INSERT INTO holds (id, resource_id, start, "end", expires_at) VALUES ('{hold}', '{rid}', 1000, 1400, 32503680000000)"#
+        ))
+        .await
+        .unwrap();
+    assert_eq!(find("holds", hold).await, only(hold));
+    assert!(find("bookings", hold).await.is_empty(), "a hold is not a booking");
+
+    client
+        .batch_execute(&format!("UPDATE holds SET booking_id = '{booking}' WHERE id = '{hold}'"))
+        .await
+        .unwrap();
+    client
+        .batch_execute(&format!("UPDATE holds SET booking_id = '{booking}' WHERE id = '{hold}'"))
+        .await
+        .expect_err("the repeat is refused: the hold is used up");
+    assert!(find("holds", hold).await.is_empty(), "the hold became the booking");
+    assert_eq!(find("bookings", booking).await, only(booking));
+    assert!(find("holds", booking).await.is_empty(), "a booking is not a hold");
+}
+
+/// An id names one row, so a second condition next to it is a mistake. Dropping either one would
+/// answer a question the caller did not ask.
+#[tokio::test]
+async fn an_id_with_any_other_condition_is_refused() {
+    let (addr, _tm) = start_test_server().await;
+    let client = connect(addr, "test").await;
+    let (a, b) = (Ulid::new(), Ulid::new());
+
+    for table in ["holds", "bookings"] {
+        for condition in [
+            format!("id = '{a}' AND resource_id = '{b}'"),
+            format!("resource_id = '{b}' AND id = '{a}'"),
+            format!("id = '{a}' AND id = '{b}'"),
+            format!("id = '{a}' AND start >= 0"),
+            format!("id > '{a}'"),
+        ] {
+            let refused = client.batch_execute(&format!("SELECT * FROM {table} WHERE {condition}")).await;
+            assert!(refused.is_err(), "{table}: accepted `{condition}`");
+        }
+    }
+}

@@ -6,6 +6,12 @@ All notable changes to deltat are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- **Look up one hold or booking by its id**: `SELECT * FROM holds WHERE id = '…'` and the same for
+  `bookings` return one row or none. A client whose commit was refused the second time it sent it can
+  now tell "the first one booked it" from "the hold ran out" without knowing the resource. The id must
+  be the only condition; combined with another it is still refused.
+
 ### Security
 - **Dependencies updated past known advisories** (`cargo update`, no `Cargo.toml` change). The
   ones on deltat's serving path: rustls 0.23.36 to 0.23.49 (TLS 1.3 messages accepted across
