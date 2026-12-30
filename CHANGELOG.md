@@ -19,6 +19,16 @@ All notable changes to deltat are documented here. The format follows
   opened after it had replaced the old one, the server went on writing to the replaced file, which no
   restart reads. It now opens the new file first, and refuses writes if the replacement may not survive
   a power loss.
+- **An expired hold can no longer be booked.** For the few seconds between a hold running out and the
+  reaper sweeping it, a commit still went through if nobody had taken the span, so the same call
+  succeeded or failed depending on the sweep. It is now refused with SQLSTATE 42704 and the message
+  `hold expired: <id>`. This never double-booked. When someone had taken the span the refusal used to
+  be 40001; it is 42704 now too. On a resource with its own opening hours and no parent, a single
+  hold's refusal still carries alternatives in DETAIL, the same span among them if it is free:
+  place a new hold on it.
+- **`retry_same_span` in DETAIL is false whenever the calendar is closed for the refused span.** It
+  used to be read from the kind of refusal, so a commit refused after the owner had closed the time
+  said that asking again could work.
 
 ### Security
 - **Dependencies updated past known advisories** (`cargo update`, no `Cargo.toml` change). The

@@ -348,6 +348,43 @@ async fn a_lost_single_commit_is_offered_alternatives_and_a_lost_kit_is_not() {
     assert!(kit.offer.is_none(), "a kit is never offered a per-resource guess");
 }
 
+/// Refusing an expired hold must not be a dead end: when nobody took the span, the caller learns in
+/// the same reply that a new hold on the very same time would work.
+#[tokio::test]
+async fn an_expired_hold_on_a_free_span_is_offered_that_span_again() {
+    let clock = Arc::new(TestClock::new(0));
+    let engine =
+        Engine::with_clock(test_wal_path("offer_expired.wal"), Arc::new(NotifyHub::new()), clock.clone()).unwrap();
+    let rid = Ulid::new();
+    engine.create_resource(rid, None, None, 1, None).await.unwrap();
+    engine.add_rule(Ulid::new(), rid, Span::new(9 * H, 17 * H), false).await.unwrap();
+    let (hold, wanted) = (Ulid::new(), Span::new(10 * H, 11 * H));
+    engine.place_hold(hold, rid, wanted, 1).await.unwrap();
+    clock.advance(2);
+
+    let offer_after_commit = async || {
+        let refused = engine
+            .commit_holds_offering(vec![(hold, Ulid::new(), None)], COUNTER_OFFER_MAX)
+            .await
+            .expect_err("the hold ran out");
+        assert!(matches!(refused.error, EngineError::HoldExpired(id) if id == hold), "got {:?}", refused.error);
+        refused.offer.expect("a schedule to offer from")
+    };
+
+    let offer = offer_after_commit().await;
+    assert!(offer.open);
+    assert_eq!(offer.alternatives, vec![wanted]);
+    let again = Ulid::new();
+    engine.place_hold(again, rid, wanted, H).await.expect("the offer is one the write path accepts");
+    engine.release_hold(again).await.unwrap();
+
+    // The owner closed that time while the hold was running, so asking for it again cannot work.
+    engine.add_rule(Ulid::new(), rid, wanted, true).await.unwrap();
+    let offer = offer_after_commit().await;
+    assert!(!offer.open);
+    assert_eq!(offer.alternatives, vec![Span::new(11 * H, 12 * H)]);
+}
+
 /// `offer::rank` must stay a pure, synchronous function of resource state. A refactor that made it
 /// async or lock-taking would reintroduce the C1 deadlock hazard and would still pass a wall-clock
 /// benchmark on an idle box, so the type system is the only reliable guard.
