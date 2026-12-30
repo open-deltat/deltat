@@ -6,6 +6,11 @@ All notable changes to deltat are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- **People booking several seats at once no longer queue for the disk one after the other.** Multi-row
+  statements now share a flush with whatever else is waiting, as single rows always did. With 16 callers
+  holding three seats each, one took 96 ms and now takes 13 ms (medians, M3 Pro).
+
 ### Fixed
 - **A damaged record length no longer cuts off the bookings behind it.** If the length of a record in the
   last megabyte of the log was damaged, opening the log took everything from there on for a torn last

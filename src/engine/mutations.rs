@@ -21,7 +21,7 @@ use super::conflict::{
     validate_timestamp,
 };
 use super::offer::{self, Refused};
-use super::{Announcement, Engine, EngineError, WalCommand};
+use super::{Announcement, Append, Engine, EngineError, WalCommand};
 
 /// The rule-collection window for a write that may need to offer alternatives.
 ///
@@ -719,7 +719,7 @@ impl Engine {
     /// a snapshot that sees the change was taken after its record was queued, so the record is
     /// flushed or refused before that snapshot is written. A failed flush stops the tenant, so the
     /// not-yet-durable change is never built on. Subscribers hear of it once durable, from the
-    /// writer, in log order. One record joins the shared group commit; several flush together.
+    /// writer, in log order.
     async fn persist_early(
         &self,
         mut locked: Locked,
@@ -729,7 +729,7 @@ impl Engine {
         let changes: Vec<Event> = records.iter().flat_map(Event::per_resource).collect();
         self.claim_new_ids(&changes)?;
         let outcome = self
-            .queue(|response| WalCommand::append(records, announce, response))
+            .queue(|response| WalCommand::Append(Append { events: records, announce, response }))
             .await?;
         for (resource_id, guard) in locked.iter_mut() {
             for change in changes.iter().filter(|c| super::event_resource_id(c) == Some(*resource_id)) {
@@ -994,7 +994,7 @@ impl Engine {
             };
             for event in guard.intervals.iter().filter_map(removal) {
                 let record = self
-                    .queue(|response| WalCommand::Append { event, announce: Vec::new(), response })
+                    .queue(|response| WalCommand::Append(Append { events: vec![event], announce: Vec::new(), response }))
                     .await?;
                 last_record = Some(record);
             }

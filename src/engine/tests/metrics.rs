@@ -135,9 +135,8 @@ fn gc_counter_matches_collected_return() {
 
 #[test]
 fn commit_and_batch_fsyncs_record_flush_histograms() {
-    // Four flushes: three group-commit singles (create, place, and the commit, which is one
-    // HoldsCommitted record) and a two-booking batch through AppendAtomic. The 2.0 batch-size
-    // sample and the fourth duration sample can only come from the AppendAtomic branch.
+    // Four flushes: three single records (create, place, and the commit, which is one HoldsCommitted
+    // record) and a two-booking batch.
     let (log, _) = with_metrics(|| {
         block_on(async {
             let path = test_wal_path("metrics_commit_fsync.wal");
@@ -198,8 +197,7 @@ fn wal_errors_counted_on_poisoned_append_and_flush() {
         fail_next_fsync();
         wal.recover().unwrap_err();
 
-        // Poisoned: the group-commit path and the AppendAtomic path must each count their
-        // failed append and failed flush.
+        // Poisoned: both the failed append and the failed flush count.
         let mut writer = Writer {
             wal,
             recording: None,
@@ -209,22 +207,11 @@ fn wal_errors_counted_on_poisoned_append_and_flush() {
         };
         block_on(async {
             let (tx, mut rx) = oneshot::channel();
-            writer.commit_batch(vec![Pending { event: create_event(), announce: Vec::new(), response: tx }]).await;
-            assert!(rx.try_recv().unwrap().is_err());
-
-            // The failure stopped the tenant, which would refuse the next write before touching
-            // the WAL, and cut the log back. Undo both to reach the atomic path's own append and flush.
-            writer.failed.store(false, std::sync::atomic::Ordering::Release);
-            fail_next_fsync();
-            writer.wal.recover().unwrap_err();
-            let (tx, mut rx) = oneshot::channel();
-            writer
-                .handle(WalCommand::AppendAtomic { events: vec![create_event()], announce: Vec::new(), response: tx })
-                .await;
+            writer.commit_batch(vec![Append { events: vec![create_event()], announce: Vec::new(), response: tx }]).await;
             assert!(rx.try_recv().unwrap().is_err());
         });
     });
 
-    assert_eq!(log.counter_total(WAL_ERRORS_TOTAL, &[("kind", "append")]), 2);
-    assert_eq!(log.counter_total(WAL_ERRORS_TOTAL, &[("kind", "flush")]), 2);
+    assert_eq!(log.counter_total(WAL_ERRORS_TOTAL, &[("kind", "append")]), 1);
+    assert_eq!(log.counter_total(WAL_ERRORS_TOTAL, &[("kind", "flush")]), 1);
 }

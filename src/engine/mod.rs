@@ -48,24 +48,20 @@ pub(super) struct Announcement {
     pub(super) recipients: Vec<Ulid>,
 }
 
+/// Events to write under one fsync, shared with every other append waiting at that moment. A failed
+/// fsync, or a crash before it, leaves none of them durable. They remain independent length+CRC
+/// records, so this does NOT guarantee all-or-none against a power loss between two of them: replay
+/// discards the torn tail and keeps the prefix. Use several only where a kept prefix is safe, as for
+/// a batch of holds, which expire on their own. Where it is not, write one record: that is why hold
+/// commits are a single `HoldsCommitted`.
+pub(super) struct Append {
+    pub(super) events: Vec<Event>,
+    pub(super) announce: Vec<Announcement>,
+    pub(super) response: oneshot::Sender<io::Result<()>>,
+}
+
 pub(super) enum WalCommand {
-    Append {
-        event: Event,
-        announce: Vec<Announcement>,
-        response: oneshot::Sender<io::Result<()>>,
-    },
-    /// Append several events under a single fsync. An fsync error, or a crash before the flush,
-    /// leaves none of them durable. They remain independent length+CRC records, so this does NOT
-    /// guarantee all-or-none against a torn write between them (a power loss or write error
-    /// after one record's bytes reach disk but before the next's): replay discards the torn tail
-    /// and keeps the prefix. Use it only where a kept prefix is safe, as for a batch of holds,
-    /// which expire on their own. Where it is not, write one record: that is why hold commits are
-    /// a single `HoldsCommitted`.
-    AppendAtomic {
-        events: Vec<Event>,
-        announce: Vec<Announcement>,
-        response: oneshot::Sender<io::Result<()>>,
-    },
+    Append(Append),
     /// Start recording every event acked from here on, until the matching `Compact` arrives.
     /// `compact_wal` sends this BEFORE it snapshots: appends processed after it are fsynced into
     /// the old file (and acked), which the compaction swap replaces, so the `Compact` handler
@@ -87,17 +83,6 @@ pub(super) enum WalCommand {
     AppendsSinceCompact {
         response: oneshot::Sender<u64>,
     },
-}
-
-impl WalCommand {
-    /// One record joins the shared group commit; several flush together as `AppendAtomic`, whose
-    /// doc says when that is safe.
-    fn append(events: Vec<Event>, announce: Vec<Announcement>, response: oneshot::Sender<io::Result<()>>) -> Self {
-        match <[Event; 1]>::try_from(events) {
-            Ok([event]) => WalCommand::Append { event, announce, response },
-            Err(events) => WalCommand::AppendAtomic { events, announce, response },
-        }
-    }
 }
 
 /// Faults a test can inject into the writer: a delay before each flush, and one failed flush. Also
@@ -129,26 +114,20 @@ struct Writer {
     faults: Arc<WalFaults>,
 }
 
-struct Pending {
-    event: Event,
-    announce: Vec<Announcement>,
-    response: oneshot::Sender<io::Result<()>>,
-}
-
 impl Writer {
     /// Block for a command; for an append, also take every append already queued (the batch window),
     /// then flush them as one. A non-append found while draining is handled after the batch.
     async fn run(mut self, mut rx: mpsc::Receiver<WalCommand>) {
         while let Some(cmd) = rx.recv().await {
-            let WalCommand::Append { event, announce, response } = cmd else {
+            let WalCommand::Append(first) = cmd else {
                 self.handle(cmd).await;
                 continue;
             };
-            let mut batch = vec![Pending { event, announce, response }];
+            let mut batch = vec![first];
             let mut after = None;
             while let Ok(next) = rx.try_recv() {
                 match next {
-                    WalCommand::Append { event, announce, response } => batch.push(Pending { event, announce, response }),
+                    WalCommand::Append(append) => batch.push(append),
                     other => {
                         after = Some(other);
                         break;
@@ -162,30 +141,22 @@ impl Writer {
         }
     }
 
-    async fn commit_batch(&mut self, batch: Vec<Pending>) {
-        let events: Vec<&Event> = batch.iter().map(|p| &p.event).collect();
+    async fn commit_batch(&mut self, batch: Vec<Append>) {
+        let events: Vec<&Event> = batch.iter().flat_map(|append| &append.events).collect();
         let result = self.write(&events).await;
         if result.is_ok() {
             self.record(events.into_iter().cloned());
-            for pending in &batch {
-                self.announce(&pending.announce);
+            for append in &batch {
+                self.announce(&append.announce);
             }
         }
-        for pending in batch {
-            let _ = pending.response.send(copy(&result));
+        for append in batch {
+            let _ = append.response.send(copy(&result));
         }
     }
 
     async fn handle(&mut self, cmd: WalCommand) {
         match cmd {
-            WalCommand::AppendAtomic { events, announce, response } => {
-                let result = self.write(&events.iter().collect::<Vec<_>>()).await;
-                if result.is_ok() {
-                    self.record(events.into_iter());
-                    self.announce(&announce);
-                }
-                let _ = response.send(result);
-            }
             WalCommand::CompactBegin { response } => {
                 self.recording = Some(Vec::new());
                 let _ = response.send(());
@@ -196,7 +167,7 @@ impl Writer {
             WalCommand::AppendsSinceCompact { response } => {
                 let _ = response.send(self.wal.appends_since_compact());
             }
-            WalCommand::Append { .. } => unreachable!("appends are batched by run"),
+            WalCommand::Append(_) => unreachable!("appends are batched by run"),
         }
     }
 
@@ -585,7 +556,9 @@ impl Engine {
 
     /// `wal_append` for several events under one flush.
     async fn wal_append_all(&self, events: Vec<Event>) -> Result<(), EngineError> {
-        let outcome = self.queue(|response| WalCommand::append(events, Vec::new(), response)).await?;
+        let outcome = self
+            .queue(|response| WalCommand::Append(Append { events, announce: Vec::new(), response }))
+            .await?;
         Self::durable(outcome).await
     }
 
