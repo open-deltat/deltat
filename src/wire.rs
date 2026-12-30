@@ -178,6 +178,7 @@ impl DeltaTHandler {
         engine: &Engine,
         tenant: &str,
         sql: &str,
+        format: &Format,
     ) -> PgWireResult<Vec<Response>> {
         let start = std::time::Instant::now();
         let parsed = enforce_query_len(sql.len()).and_then(|()| sql::parse_sql(sql).map_err(sql_err));
@@ -188,7 +189,7 @@ impl DeltaTHandler {
                 return Err(e);
             }
         };
-        self.execute_command(engine, tenant, cmd, start).await
+        self.execute_command(engine, tenant, cmd, format, start).await
     }
 
     /// `start` is the caller's clock, opened before parsing, so the recorded duration covers
@@ -198,10 +199,11 @@ impl DeltaTHandler {
         engine: &Engine,
         tenant: &str,
         cmd: Command,
+        format: &Format,
         start: std::time::Instant,
     ) -> PgWireResult<Vec<Response>> {
         let label = crate::observability::command_label(&cmd);
-        let result = self.execute_command_inner(engine, cmd).await;
+        let result = self.execute_command_inner(engine, cmd, format).await;
         let elapsed = start.elapsed();
         // "kind" separates the expected steady state (conflicts) from real failures. Values stay
         // bounded: the EngineError kinds plus "none" (success) and "other" (non-engine errors).
@@ -226,6 +228,7 @@ impl DeltaTHandler {
         &self,
         engine: &Engine,
         cmd: Command,
+        format: &Format,
     ) -> Result<Vec<Response>, WireError> {
         match cmd {
             Command::InsertResource {
@@ -369,7 +372,7 @@ impl DeltaTHandler {
                     .compute_availability(resource_id, start, end, min_duration)
                     .await?;
 
-                let schema = Arc::new(availability_schema());
+                let schema = Arc::new(in_format(availability_schema(), format)?);
 
                 let rid_str = resource_id.to_string();
                 let rows: Vec<PgWireResult<_>> = slots
@@ -399,7 +402,7 @@ impl DeltaTHandler {
                     .compute_multi_availability(&resource_ids, start, end, min_available, min_duration)
                     .await?;
 
-                let schema = Arc::new(multi_availability_schema());
+                let schema = Arc::new(in_format(multi_availability_schema(), format)?);
 
                 let rows: Vec<PgWireResult<_>> = slots
                     .into_iter()
@@ -427,7 +430,7 @@ impl DeltaTHandler {
                     .await?;
 
                 // Per-resource rows reuse the single-availability schema (resource_id, start, end).
-                let schema = Arc::new(availability_schema());
+                let schema = Arc::new(in_format(availability_schema(), format)?);
 
                 let rows: Vec<PgWireResult<_>> = slots
                     .into_iter()
@@ -470,7 +473,7 @@ impl DeltaTHandler {
                     }
                 };
 
-                Ok(encode_rows(Arc::new(resources_schema()), filtered, |e, r| {
+                Ok(encode_rows(Arc::new(in_format(resources_schema(), format)?), filtered, |e, r| {
                     e.encode_field(&r.id.to_string())?;
                     e.encode_field(&r.parent_id.map(|p| p.to_string()))?;
                     e.encode_field(&r.name)?;
@@ -480,7 +483,7 @@ impl DeltaTHandler {
             }
             Command::SelectRules { resource_id } => {
                 let rules = engine.get_rules(resource_id).await?;
-                Ok(encode_rows(Arc::new(rules_schema()), rules, |e, r| {
+                Ok(encode_rows(Arc::new(in_format(rules_schema(), format)?), rules, |e, r| {
                     e.encode_field(&r.id.to_string())?;
                     e.encode_field(&r.resource_id.to_string())?;
                     e.encode_field(&r.start)?;
@@ -490,7 +493,7 @@ impl DeltaTHandler {
             }
             Command::SelectBookings { resource_id, filters } => {
                 let bookings = engine.get_bookings(resource_id, &filters).await?;
-                Ok(encode_rows(Arc::new(bookings_schema()), bookings, |e, b| {
+                Ok(encode_rows(Arc::new(in_format(bookings_schema(), format)?), bookings, |e, b| {
                     e.encode_field(&b.id.to_string())?;
                     e.encode_field(&b.resource_id.to_string())?;
                     e.encode_field(&b.start)?;
@@ -500,7 +503,7 @@ impl DeltaTHandler {
             }
             Command::SelectHolds { resource_id, filters } => {
                 let holds = engine.get_holds(resource_id, &filters).await?;
-                Ok(encode_rows(Arc::new(holds_schema()), holds, |e, h| {
+                Ok(encode_rows(Arc::new(in_format(holds_schema(), format)?), holds, |e, h| {
                     e.encode_field(&h.id.to_string())?;
                     e.encode_field(&h.resource_id.to_string())?;
                     e.encode_field(&h.start)?;
@@ -510,7 +513,7 @@ impl DeltaTHandler {
             }
             Command::SelectBookingsMulti { resource_ids, filters } => {
                 let bookings = engine.get_bookings_multi(&resource_ids, &filters).await?;
-                Ok(encode_rows(Arc::new(bookings_schema()), bookings, |e, b| {
+                Ok(encode_rows(Arc::new(in_format(bookings_schema(), format)?), bookings, |e, b| {
                     e.encode_field(&b.id.to_string())?;
                     e.encode_field(&b.resource_id.to_string())?;
                     e.encode_field(&b.start)?;
@@ -520,7 +523,7 @@ impl DeltaTHandler {
             }
             Command::SelectHoldsMulti { resource_ids, filters } => {
                 let holds = engine.get_holds_multi(&resource_ids, &filters).await?;
-                Ok(encode_rows(Arc::new(holds_schema()), holds, |e, h| {
+                Ok(encode_rows(Arc::new(in_format(holds_schema(), format)?), holds, |e, h| {
                     e.encode_field(&h.id.to_string())?;
                     e.encode_field(&h.resource_id.to_string())?;
                     e.encode_field(&h.start)?;
@@ -605,6 +608,30 @@ fn encode_rows<T>(
     vec![Response::Query(QueryResponse::new(schema, stream::iter(rows)))]
 }
 
+/// Put a result schema into the format the client asked for in Bind. Rows are encoded from the same
+/// schema that announces them, so what is described and what is sent cannot disagree.
+///
+/// `Format::format_for` indexes the client's list unchecked, so a list shorter than the row is
+/// refused first; it would otherwise panic the connection. SQLSTATE 08P01 = protocol_violation.
+fn in_format(schema: Vec<FieldInfo>, format: &Format) -> PgWireResult<Vec<FieldInfo>> {
+    if let Format::Individual(codes) = format
+        && codes.len() < schema.len()
+    {
+        return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+            "ERROR".into(),
+            "08P01".into(),
+            format!("bind message has {} result formats but query has {} columns", codes.len(), schema.len()),
+        ))));
+    }
+    Ok(schema
+        .into_iter()
+        .enumerate()
+        .map(|(i, f)| {
+            FieldInfo::new(f.name().into(), f.table_id(), f.column_id(), f.datatype().clone(), format.format_for(i))
+        })
+        .collect())
+}
+
 fn availability_schema() -> Vec<FieldInfo> {
     vec![
         FieldInfo::new(
@@ -679,7 +706,8 @@ impl SimpleQueryHandler for DeltaTHandler {
         PgWireError: From<C::Error>,
     {
         let (engine, tenant) = self.resolve_engine(client)?;
-        self.run_statement(&engine, &tenant, query).await
+        // The simple protocol has no Bind to ask for anything else: its results are always text.
+        self.run_statement(&engine, &tenant, query, &Format::UnifiedText).await
     }
 }
 
@@ -728,9 +756,10 @@ impl QueryParser for DeltaTQueryParser {
     fn get_result_schema(
         &self,
         stmt: &String,
-        _column_format: Option<&Format>,
+        column_format: Option<&Format>,
     ) -> PgWireResult<Vec<FieldInfo>> {
-        Ok(schema_for_sql(stmt))
+        // None is a statement Describe: Bind has not happened, and the protocol announces text.
+        in_format(schema_for_sql(stmt), column_format.unwrap_or(&Format::UnifiedText))
     }
 }
 
@@ -757,7 +786,7 @@ impl ExtendedQueryHandler for DeltaTHandler {
     {
         let (engine, tenant) = self.resolve_engine(client)?;
         let sql = substitute_params(portal);
-        let mut responses = self.run_statement(&engine, &tenant, &sql).await?;
+        let mut responses = self.run_statement(&engine, &tenant, &sql, &portal.result_column_format).await?;
         Ok(responses.remove(0))
     }
 
@@ -787,7 +816,8 @@ impl ExtendedQueryHandler for DeltaTHandler {
         C::Error: Debug,
         PgWireError: From<C::Error>,
     {
-        Ok(DescribePortalResponse::new(schema_for_sql(&target.statement.statement)))
+        let schema = in_format(schema_for_sql(&target.statement.statement), &target.result_column_format)?;
+        Ok(DescribePortalResponse::new(schema))
     }
 }
 
@@ -1674,6 +1704,35 @@ mod tests {
     }
 
     #[test]
+    fn result_schema_follows_the_format_bind_asked_for() {
+        use FieldFormat::{Binary, Text};
+        let formats = |sql: &str, format: Option<Format>| {
+            DeltaTQueryParser
+                .get_result_schema(&sql.to_string(), format.as_ref())
+                .map(|schema| schema.iter().map(FieldInfo::format).collect::<Vec<_>>())
+        };
+        let rules = "SELECT * FROM rules WHERE resource_id = $1";
+
+        assert_eq!(formats(rules, None).unwrap(), [Text; 5], "a statement Describe precedes Bind");
+        assert_eq!(formats(rules, Some(Format::UnifiedText)).unwrap(), [Text; 5]);
+        assert_eq!(formats(rules, Some(Format::UnifiedBinary)).unwrap(), [Binary; 5]);
+        assert_eq!(
+            formats(rules, Some(Format::Individual(vec![0, 0, 1, 1, 0]))).unwrap(),
+            [Text, Text, Binary, Binary, Text]
+        );
+
+        // Fewer codes than columns is a client error, never a panic of its connection.
+        let Err(PgWireError::UserError(info)) = formats(rules, Some(Format::Individual(vec![1, 1]))) else {
+            panic!("a short format list must be refused");
+        };
+        assert_eq!(info.code, "08P01");
+
+        // A write returns no columns, so there is nothing for the codes to be short of.
+        let delete = "DELETE FROM bookings WHERE id = $1";
+        assert_eq!(formats(delete, Some(Format::Individual(vec![1, 1]))).unwrap(), []);
+    }
+
+    #[test]
     fn schema_for_select_resources() {
         let schema = schema_for_sql("SELECT * FROM resources");
         assert_eq!(schema.len(), 5);
@@ -1884,7 +1943,7 @@ mod tests {
         engine: &Engine,
         cmd: Command,
     ) -> PgWireResult<Vec<Response>> {
-        handler.execute_command(engine, "test", cmd, std::time::Instant::now()).await
+        handler.execute_command(engine, "test", cmd, &Format::UnifiedText, std::time::Instant::now()).await
     }
 
     fn setup_handler_with_subs() -> (
@@ -2010,11 +2069,11 @@ mod tests {
         let insert = format!(
             r#"INSERT INTO holds (id, resource_id, start, "end", expires_at) VALUES ('{hid}', '{rid}', 1000, 2000, {expires})"#
         );
-        handler.run_statement(&engine, "test", &insert).await.unwrap();
+        handler.run_statement(&engine, "test", &insert, &Format::UnifiedText).await.unwrap();
 
         let bid = Ulid::new();
         let commit = format!("UPDATE holds SET booking_id = '{bid}', label = 'picnic' WHERE id = '{hid}'");
-        let responses = handler.run_statement(&engine, "test", &commit).await.unwrap();
+        let responses = handler.run_statement(&engine, "test", &commit, &Format::UnifiedText).await.unwrap();
         assert_eq!(responses.len(), 1);
         match &responses[0] {
             Response::Execution(tag) => assert_eq!(tag, &Tag::new("UPDATE").with_rows(1)),
@@ -2038,7 +2097,7 @@ mod tests {
             Ulid::new(),
             Ulid::new()
         );
-        let result = handler.run_statement(&engine, "test", &commit).await;
+        let result = handler.run_statement(&engine, "test", &commit, &Format::UnifiedText).await;
         assert!(result.is_err());
     }
 
@@ -2058,7 +2117,7 @@ mod tests {
         let insert = format!(
             r#"INSERT INTO holds (id, resource_id, start, "end", expires_at) VALUES ('{hid}', '{rid}', 1000, 2000, {expires})"#
         );
-        handler.run_statement(&engine, "test", &insert).await.unwrap();
+        handler.run_statement(&engine, "test", &insert, &Format::UnifiedText).await.unwrap();
 
         let bid = Ulid::new();
         let mut tasks = Vec::new();
@@ -2067,7 +2126,7 @@ mod tests {
             let engine = engine.clone();
             let commit = format!("UPDATE holds SET booking_id = '{bid}' WHERE id = '{hid}'");
             tasks.push(tokio::spawn(async move {
-                handler.run_statement(&engine, "test", &commit).await.is_ok()
+                handler.run_statement(&engine, "test", &commit, &Format::UnifiedText).await.is_ok()
             }));
         }
         for _ in 0..7 {
@@ -2078,7 +2137,7 @@ mod tests {
                 Ulid::new()
             );
             tasks.push(tokio::spawn(async move {
-                handler.run_statement(&engine, "test", &steal).await.is_ok()
+                handler.run_statement(&engine, "test", &steal, &Format::UnifiedText).await.is_ok()
             }));
         }
 
@@ -2171,14 +2230,14 @@ mod tests {
                 let rid = Ulid::new();
                 engine.create_resource(rid, None, None, 1, None).await.unwrap();
                 let ok_sql = format!("SELECT * FROM bookings WHERE resource_id = '{rid}'");
-                handler.run_statement(&engine, "acme", &ok_sql).await.unwrap();
+                handler.run_statement(&engine, "acme", &ok_sql, &Format::UnifiedText).await.unwrap();
 
                 let missing = Ulid::new();
                 let bad_sql = format!(
                     r#"INSERT INTO bookings (id, resource_id, start, "end") VALUES ('{}', '{missing}', 1000, 2000)"#,
                     Ulid::new()
                 );
-                assert!(handler.run_statement(&engine, "acme", &bad_sql).await.is_err());
+                assert!(handler.run_statement(&engine, "acme", &bad_sql, &Format::UnifiedText).await.is_err());
             })
         });
 
@@ -2214,9 +2273,9 @@ mod tests {
         let (log, ()) = with_metrics(|| {
             block_on(async {
                 let (handler, _rx, engine) = setup_handler_with_subs();
-                assert!(handler.run_statement(&engine, "t", "THIS IS NOT SQL").await.is_err());
+                assert!(handler.run_statement(&engine, "t", "THIS IS NOT SQL", &Format::UnifiedText).await.is_err());
                 let oversized = format!("SELECT 1 -- {}", "x".repeat(MAX_QUERY_LEN));
-                assert!(handler.run_statement(&engine, "t", &oversized).await.is_err());
+                assert!(handler.run_statement(&engine, "t", &oversized, &Format::UnifiedText).await.is_err());
             })
         });
         assert_eq!(log.counter_total(crate::observability::PARSE_ERRORS_TOTAL, &[]), 2);

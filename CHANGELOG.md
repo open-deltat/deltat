@@ -6,6 +6,13 @@ All notable changes to deltat are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- **Prepared queries return results in the format the client asked for.** Every column was sent as
+  text whatever Bind requested. A client that reads results in binary, such as `tokio-postgres`,
+  failed on `start`, `end` and other numbers, and read `blocking = false` on a rule as true without
+  an error. Clients that ask for text, and the simple protocol, get the same results as before. A
+  Bind that lists fewer result formats than the query has columns is now refused with `08P01`.
+
 ### Security
 - **Dependencies updated past known advisories** (`cargo update`, no `Cargo.toml` change). The
   ones on deltat's serving path: rustls 0.23.36 to 0.23.49 (TLS 1.3 messages accepted across
