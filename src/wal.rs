@@ -110,6 +110,42 @@ fn encode_event(writer: &mut impl Write, event: &Event) -> io::Result<()> {
     Ok(())
 }
 
+/// Every wait for the disk goes through here, so that a test can go without.
+fn fsync(file: &File) -> io::Result<()> {
+    #[cfg(test)]
+    if NoFsync::active() {
+        return Ok(());
+    }
+    file.sync_all()
+}
+
+/// While this lives, logs written on this thread are not fsynced. For tests that restart thousands of
+/// times: only a power loss tells the difference, and a restart inside one process has none.
+#[cfg(test)]
+pub(crate) struct NoFsync(());
+
+#[cfg(test)]
+thread_local!(static NO_FSYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+#[cfg(test)]
+impl NoFsync {
+    pub(crate) fn on_this_thread() -> Self {
+        NO_FSYNC.set(true);
+        Self(())
+    }
+
+    fn active() -> bool {
+        NO_FSYNC.get()
+    }
+}
+
+#[cfg(test)]
+impl Drop for NoFsync {
+    fn drop(&mut self) {
+        NO_FSYNC.set(false);
+    }
+}
+
 /// Append-only Write-Ahead Log.
 ///
 /// Format per entry: `[u32: len][bincode: Event][u32: crc32]`
@@ -156,13 +192,13 @@ impl Wal {
             .open(path)?;
         if file.metadata()?.len() > valid_len {
             file.set_len(valid_len)?;
-            file.sync_all()?;
+            fsync(&file)?;
         }
         let mut writer = BufWriter::new(file);
         if writer.get_ref().metadata()?.len() == 0 {
             write_header(&mut writer)?;
             writer.flush()?;
-            writer.get_ref().sync_all()?;
+            fsync(writer.get_ref())?;
         }
         Ok(Self {
             writer,
@@ -218,7 +254,7 @@ impl Wal {
             return Err(io::Error::other("WAL poisoned by an earlier flush failure"));
         }
         self.writer.flush()?;
-        self.writer.get_ref().sync_all()
+        fsync(self.writer.get_ref())
     }
 
     /// Return the WAL file path.
@@ -237,8 +273,7 @@ impl Wal {
             encode_event(&mut writer, event)?;
         }
         writer.flush()?;
-        writer.get_ref().sync_all()?;
-        Ok(())
+        fsync(writer.get_ref())
     }
 
     /// Atomic swap: rename temp file over the WAL and reopen.
@@ -289,7 +324,7 @@ impl Wal {
     /// Shared by compaction and by the format upgrade, which need identical guarantees.
     fn sync_directory(path: &Path) -> io::Result<()> {
         let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
-        File::open(dir.unwrap_or(Path::new(".")))?.sync_all()
+        fsync(&File::open(dir.unwrap_or(Path::new(".")))?)
     }
 
     /// Walk the log, returning the events of the valid prefix, its byte length (the boundary `open`
