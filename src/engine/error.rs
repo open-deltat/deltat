@@ -19,6 +19,9 @@ pub enum EngineError {
         span: Span,
         closed: Vec<Span>,
     },
+    /// AVAIL-11: the hold ran out before it was committed. Its span may still be free, but it is no
+    /// longer the caller's.
+    HoldExpired(Ulid),
     CycleDetected(Ulid),
     HasChildren(Ulid),
     CapacityExceeded(u32),
@@ -63,6 +66,7 @@ impl std::fmt::Display for EngineError {
                     closed.len()
                 )
             }
+            EngineError::HoldExpired(id) => write!(f, "hold expired: {id}"),
             EngineError::CycleDetected(id) => write!(f, "cycle detected at resource: {id}"),
             EngineError::HasChildren(id) => {
                 write!(f, "cannot delete resource {id}: has children")
@@ -85,6 +89,7 @@ impl EngineError {
             EngineError::Conflict(_) => "conflict",
             EngineError::NotCoveredByParent { .. } => "not_covered_by_parent",
             EngineError::ClosedBySchedule { .. } => "closed_by_schedule",
+            EngineError::HoldExpired(_) => "hold_expired",
             EngineError::CycleDetected(_) => "cycle_detected",
             EngineError::HasChildren(_) => "has_children",
             EngineError::CapacityExceeded(_) => "capacity_exceeded",
@@ -103,7 +108,8 @@ impl EngineError {
     pub fn sqlstate(&self) -> &'static str {
         match self {
             EngineError::Conflict(_) | EngineError::CapacityExceeded(_) => "40001",
-            EngineError::NotFound(_) => "42704",
+            // An expired hold is as gone as a swept one, so a caller sees one code for both.
+            EngineError::NotFound(_) | EngineError::HoldExpired(_) => "42704",
             EngineError::AlreadyExists(_) => "23505",
             EngineError::NotCoveredByParent { .. } | EngineError::ClosedBySchedule { .. } => "23514",
             EngineError::CycleDetected(_) | EngineError::HasChildren(_) => "23503",
@@ -123,6 +129,7 @@ impl EngineError {
             EngineError::Conflict(_)
                 | EngineError::CapacityExceeded(_)
                 | EngineError::ClosedBySchedule { .. }
+                | EngineError::HoldExpired(_)
         )
     }
 
@@ -159,6 +166,7 @@ mod tests {
                 span,
                 closed: vec![span],
             },
+            EngineError::HoldExpired(id),
             EngineError::CycleDetected(id),
             EngineError::HasChildren(id),
             EngineError::CapacityExceeded(1),

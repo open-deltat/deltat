@@ -13,6 +13,7 @@ use crate::limits::MAX_VALID_TIMESTAMP_MS;
 use crate::model::{Ms, ResourceState, Span};
 
 use super::availability::availability;
+use super::conflict::check_rules_admit;
 use super::EngineError;
 
 /// Rule context already collected at a refusal point.
@@ -45,6 +46,10 @@ pub struct CounterOffer {
     /// detector), so an empty `alternatives` here means "nothing to enumerate", never "nothing is
     /// free". Collapsing the two would have the caller tell a customer the calendar is full.
     pub unscheduled: bool,
+    /// The opening rules admit the requested span, so asking for it again can work once whatever
+    /// takes it up is gone. Read from the rules and not from the error: a hold can expire on time
+    /// the owner has closed since.
+    pub open: bool,
 }
 
 impl CounterOffer {
@@ -101,11 +106,20 @@ pub(crate) fn rank(
     window_end: Ms,
     limit: usize,
 ) -> CounterOffer {
+    let open = check_rules_admit(
+        rs,
+        requested,
+        ctx.inherited_non_blocking,
+        ctx.inherited_blocking,
+        ctx.ancestor_has_schedule,
+    )
+    .is_ok();
     let empty = |unscheduled| CounterOffer {
         requested: *requested,
         as_of: now,
         alternatives: Vec::new(),
         unscheduled,
+        open,
     };
 
     if limit == 0 {
@@ -148,9 +162,7 @@ pub(crate) fn rank(
         .collect();
 
     CounterOffer {
-        requested: *requested,
-        as_of: now,
         alternatives,
-        unscheduled: false,
+        ..empty(false)
     }
 }
