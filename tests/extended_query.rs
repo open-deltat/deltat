@@ -7,7 +7,7 @@ mod common;
 
 use common::{connect, data_rows, start_test_server};
 use tokio_postgres::types::{ToSql, Type};
-use tokio_postgres::Client;
+use tokio_postgres::{Client, Row};
 use ulid::Ulid;
 
 const INSERT_BOOKING: &str =
@@ -165,13 +165,95 @@ async fn prepared_availability_query_matches_simple_protocol() {
     assert_eq!(simple[1].get(1), Some("1400"));
     assert_eq!(simple[1].get(2), Some("2000"));
 
-    // The extended path must produce the same windows. start/end are INT8 and the server
-    // text-encodes rows regardless of the requested result format, so numeric cells are
-    // asserted via the simple protocol above and only VARCHAR cells are decoded here.
     assert_eq!(extended.len(), simple.len());
-    for row in &extended {
+    for (row, text) in extended.iter().zip(&simple) {
         assert_eq!(row.get::<_, String>("resource_id"), rid_s);
+        assert_eq!(Some(row.get::<_, i64>("start").to_string().as_str()), text.get("start"));
+        assert_eq!(Some(row.get::<_, i64>("end").to_string().as_str()), text.get("end"));
     }
+}
+
+/// tokio-postgres asks for every result column in binary, so a typed read only works when the
+/// server encodes what Bind requested. One read per result shape, NULLs and the boolean included.
+#[tokio::test]
+async fn prepared_reads_decode_typed_columns_in_binary() {
+    let (addr, _tm) = start_test_server().await;
+    let client = connect(addr, "test").await;
+    let parent = create_bookable_resource(&client).await.to_string();
+    let rid = Ulid::new().to_string();
+    let [open, closed, labelled, unlabelled, hold] = std::array::from_fn(|_| Ulid::new().to_string());
+    for sql in [
+        format!("INSERT INTO resources (id, parent_id, name, capacity, buffer_after) VALUES ('{rid}', '{parent}', 'Court 1', 1, 50)"),
+        format!(r#"INSERT INTO rules (id, resource_id, start, "end", blocking) VALUES ('{open}', '{rid}', 1000, 2000, false)"#),
+        format!(r#"INSERT INTO rules (id, resource_id, start, "end", blocking) VALUES ('{closed}', '{rid}', 1900, 2000, true)"#),
+        format!(r#"INSERT INTO bookings (id, resource_id, start, "end", label) VALUES ('{labelled}', '{rid}', 1000, 1100, 'Alex')"#),
+        format!(r#"INSERT INTO bookings (id, resource_id, start, "end") VALUES ('{unlabelled}', '{rid}', 1200, 1300)"#),
+        // The server clamps a far-future expiry to its own ceiling, so this hold stays live.
+        format!(r#"INSERT INTO holds (id, resource_id, start, "end", expires_at) VALUES ('{hold}', '{rid}', 1400, 1500, 32503680000000)"#),
+    ] {
+        client.batch_execute(&sql).await.unwrap();
+    }
+    let span = |row: &Row| (row.get::<_, i64>("start"), row.get::<_, i64>("end"));
+
+    // 50 of buffer after each allocation, and the blocking rule closes the day at 1900.
+    let free = vec![(1150, 1200), (1350, 1400), (1550, 1900)];
+    for sql in [
+        r#"SELECT * FROM availability WHERE resource_id = $1 AND start >= 1000 AND "end" <= 2000"#,
+        r#"SELECT * FROM availability WHERE resource_id IN ($1) AND start >= 1000 AND "end" <= 2000"#,
+        r#"SELECT * FROM availability WHERE resource_id IN ($1) AND min_available = 1 AND start >= 1000 AND "end" <= 2000"#,
+    ] {
+        let rows = client.query(sql, &[&rid]).await.unwrap();
+        assert_eq!(rows.iter().map(span).collect::<Vec<_>>(), free, "{sql}");
+    }
+
+    for sql in [
+        "SELECT * FROM bookings WHERE resource_id = $1",
+        "SELECT * FROM bookings WHERE resource_id IN ($1)",
+    ] {
+        let rows = client.query(sql, &[&rid]).await.unwrap();
+        let bookings: Vec<_> =
+            rows.iter().map(|r| (r.get("id"), span(r), r.get::<_, Option<&str>>("label"))).collect();
+        assert_eq!(
+            bookings,
+            vec![(labelled.as_str(), (1000, 1100), Some("Alex")), (unlabelled.as_str(), (1200, 1300), None)],
+            "{sql}"
+        );
+    }
+    let one = client.query_one("SELECT * FROM bookings WHERE id = $1", &[&unlabelled]).await.unwrap();
+    assert_eq!((one.get("id"), span(&one)), (unlabelled.as_str(), (1200, 1300)));
+
+    let text = data_rows(&client, &format!("SELECT * FROM holds WHERE resource_id = '{rid}'")).await;
+    for (sql, id) in [
+        ("SELECT * FROM holds WHERE resource_id = $1", &rid),
+        ("SELECT * FROM holds WHERE resource_id IN ($1)", &rid),
+        ("SELECT * FROM holds WHERE id = $1", &hold),
+    ] {
+        let rows = client.query(sql, &[id]).await.unwrap();
+        assert_eq!(rows.len(), 1, "{sql}");
+        assert_eq!((rows[0].get("id"), span(&rows[0])), (hold.as_str(), (1400, 1500)), "{sql}");
+        // Clamped by the server, so the only known value is the one the simple protocol reports.
+        let expires_at = rows[0].get::<_, i64>("expires_at").to_string();
+        assert_eq!(text[0].get("expires_at"), Some(expires_at.as_str()), "{sql}");
+    }
+
+    let rows = client.query("SELECT * FROM rules WHERE resource_id = $1", &[&rid]).await.unwrap();
+    let mut rules: Vec<_> = rows.iter().map(|r| (span(r), r.get::<_, bool>("blocking"))).collect();
+    rules.sort_unstable();
+    assert_eq!(rules, vec![((1000, 2000), false), ((1900, 2000), true)]);
+
+    let resource = |id: String| {
+        let client = &client;
+        async move { client.query_one("SELECT * FROM resources WHERE id = $1", &[&id]).await.unwrap() }
+    };
+    let child = resource(rid).await;
+    assert_eq!(child.get::<_, Option<&str>>("parent_id"), Some(parent.as_str()));
+    assert_eq!(child.get::<_, Option<&str>>("name"), Some("Court 1"));
+    assert_eq!(child.get::<_, i64>("capacity"), 1);
+    assert_eq!(child.get::<_, Option<i64>>("buffer_after"), Some(50));
+    let root = resource(parent).await;
+    assert_eq!(root.get::<_, Option<&str>>("parent_id"), None);
+    assert_eq!(root.get::<_, Option<&str>>("name"), None);
+    assert_eq!(root.get::<_, Option<i64>>("buffer_after"), None);
 }
 
 // ── The "any Postgres client" promise ──────────────────────────────────────
@@ -350,6 +432,62 @@ async fn a_refusal_carries_its_alternatives_in_the_detail_field() {
     }
 }
 
+/// A hold runs out, a booking does not, so a refused caller needs to know which one it met: wait for
+/// the first, look elsewhere after the second.
+#[tokio::test]
+async fn a_refusal_says_whether_a_hold_or_a_booking_is_in_the_way() {
+    let (addr, _tm) = start_test_server().await;
+    let client = connect(addr, "default").await;
+    let detail_of_refusal = async |rid: Ulid, start: i64, end: i64| -> serde_json::Value {
+        let refused = client
+            .batch_execute(&format!(
+                r#"INSERT INTO bookings (id, resource_id, start, "end") VALUES ('{}', '{rid}', {start}, {end})"#,
+                Ulid::new()
+            ))
+            .await
+            .expect_err("the span must be refused");
+        let detail = refused.as_db_error().and_then(|e| e.detail()).expect("a refusal with DETAIL").to_string();
+        serde_json::from_str(&detail).unwrap()
+    };
+    let write = async |sql: String| client.batch_execute(&sql).await.unwrap();
+    let hold = |rid: Ulid, start: i64, end: i64| {
+        let id = Ulid::new();
+        (id, format!(
+            r#"INSERT INTO holds (id, resource_id, start, "end", expires_at) VALUES ('{id}', '{rid}', {start}, {end}, 32503680000000)"#
+        ))
+    };
+    let book = |rid: Ulid, start: i64, end: i64| format!(
+        r#"INSERT INTO bookings (id, resource_id, start, "end") VALUES ('{}', '{rid}', {start}, {end})"#,
+        Ulid::new()
+    );
+
+    // Open 1000..2000. The hold takes all of it, so there is nothing else to offer: exactly when
+    // knowing that it may come back matters most.
+    let held = create_bookable_resource(&client).await;
+    let (hold_id, place) = hold(held, 1000, 2000);
+    write(place).await;
+    let detail = detail_of_refusal(held, 1200, 1400).await;
+    assert_eq!(detail["blocked_by"], "hold");
+    assert_eq!(detail["alternatives"], serde_json::json!([]));
+    assert!(!detail.to_string().contains(&hold_id.to_string()), "whose hold it is stays private");
+
+    // Both overlap: the booking stays when the hold runs out.
+    let both = create_bookable_resource(&client).await;
+    write(hold(both, 1000, 1300).1).await;
+    write(book(both, 1300, 1500)).await;
+    assert_eq!(detail_of_refusal(both, 1200, 1400).await["blocked_by"], "booking");
+
+    // Two places, one booked and one held: the held one is what is missing.
+    let pair = create_bookable_resource(&client).await;
+    write(format!("UPDATE resources SET capacity = 2 WHERE id = '{pair}'")).await;
+    write(book(pair, 1200, 1400)).await;
+    write(hold(pair, 1200, 1400).1).await;
+    assert_eq!(detail_of_refusal(pair, 1200, 1400).await["blocked_by"], "hold");
+
+    // Closed time is nobody's hold or booking.
+    assert!(detail_of_refusal(both, 500, 700).await.get("blocked_by").is_none());
+}
+
 #[tokio::test]
 async fn several_holds_hold_and_commit_together_with_bound_parameters() {
     // MCP-K1 the way an SDK sends it: one prepared multi-row INSERT holds a kit across resources,
@@ -387,5 +525,72 @@ async fn several_holds_hold_and_commit_together_with_bound_parameters() {
         assert_eq!(rows[0].get(0), Some(bid.as_str()));
         assert_eq!((rows[0].get(2), rows[0].get(3)), (Some("1200"), Some("1400")), "the hold's span");
         assert_eq!(rows[0].get(4), Some(label));
+    }
+}
+
+/// A client that repeats a commit after a dropped connection may be refused because the first one
+/// booked, or because the hold ran out. It knows the ids it sent; one read by id settles which.
+#[tokio::test]
+async fn a_hold_and_its_booking_are_found_by_id_alone() {
+    let (addr, _tm) = start_test_server().await;
+    let client = connect(addr, "test").await;
+    let rid = create_bookable_resource(&client).await;
+    let (hold, booking, other) = (Ulid::new(), Ulid::new(), Ulid::new());
+    client
+        .batch_execute(&format!(
+            r#"INSERT INTO bookings (id, resource_id, start, "end") VALUES ('{other}', '{rid}', 1500, 2000)"#
+        ))
+        .await
+        .unwrap();
+    let find = async |table: &str, id: Ulid| {
+        // Prepared, so the announced columns are checked against the rows as well.
+        let statement = client.prepare(&format!("SELECT * FROM {table} WHERE id = $1")).await.unwrap();
+        let rows = client.query(&statement, &[&id.to_string()]).await.unwrap();
+        rows.iter().map(|r| (r.get::<_, String>("id"), r.get::<_, String>("resource_id"))).collect::<Vec<_>>()
+    };
+    let only = |id: Ulid| vec![(id.to_string(), rid.to_string())];
+
+    assert!(find("holds", hold).await.is_empty(), "nothing placed yet");
+    client
+        .batch_execute(&format!(
+            r#"INSERT INTO holds (id, resource_id, start, "end", expires_at) VALUES ('{hold}', '{rid}', 1000, 1400, 32503680000000)"#
+        ))
+        .await
+        .unwrap();
+    assert_eq!(find("holds", hold).await, only(hold));
+    assert!(find("bookings", hold).await.is_empty(), "a hold is not a booking");
+
+    client
+        .batch_execute(&format!("UPDATE holds SET booking_id = '{booking}' WHERE id = '{hold}'"))
+        .await
+        .unwrap();
+    client
+        .batch_execute(&format!("UPDATE holds SET booking_id = '{booking}' WHERE id = '{hold}'"))
+        .await
+        .expect_err("the repeat is refused: the hold is used up");
+    assert!(find("holds", hold).await.is_empty(), "the hold became the booking");
+    assert_eq!(find("bookings", booking).await, only(booking));
+    assert!(find("holds", booking).await.is_empty(), "a booking is not a hold");
+}
+
+/// An id names one row, so a second condition next to it is a mistake. Dropping either one would
+/// answer a question the caller did not ask.
+#[tokio::test]
+async fn an_id_with_any_other_condition_is_refused() {
+    let (addr, _tm) = start_test_server().await;
+    let client = connect(addr, "test").await;
+    let (a, b) = (Ulid::new(), Ulid::new());
+
+    for table in ["holds", "bookings"] {
+        for condition in [
+            format!("id = '{a}' AND resource_id = '{b}'"),
+            format!("resource_id = '{b}' AND id = '{a}'"),
+            format!("id = '{a}' AND id = '{b}'"),
+            format!("id = '{a}' AND start >= 0"),
+            format!("id > '{a}'"),
+        ] {
+            let refused = client.batch_execute(&format!("SELECT * FROM {table} WHERE {condition}")).await;
+            assert!(refused.is_err(), "{table}: accepted `{condition}`");
+        }
     }
 }

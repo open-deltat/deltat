@@ -119,7 +119,8 @@ pub struct Wal {
     writer: BufWriter<File>,
     path: PathBuf,
     appends_since_compact: u64,
-    /// Set when a flush failed and `recover` could not re-establish a clean tail. Every append
+    /// Set when a flush failed and `recover` could not re-establish a clean tail, or when a
+    /// compaction could not make its rename durable. Every append
     /// errors while poisoned (each failed flush retries recovery), so nothing is ever
     /// acknowledged behind bytes replay will stop at.
     poisoned: bool,
@@ -142,7 +143,8 @@ impl Wal {
         // old file or the intact new one.
         let valid_len = if version < FORMAT_VERSION && scanned_len > 0 {
             Self::write_compact_file(path, &events)?;
-            Self::swap_temp_into_place(path)?;
+            fs::rename(path.with_extension("wal.tmp"), path)?;
+            Self::sync_directory(path)?;
             fs::metadata(path)?.len()
         } else {
             scanned_len
@@ -241,17 +243,21 @@ impl Wal {
 
     /// Atomic swap: rename temp file over the WAL and reopen.
     /// This is fast. Call while holding the WAL lock.
+    ///
+    /// The new file is opened before the rename, so a failure up to there leaves the old file in
+    /// place and in use. After the rename nothing may go to the old one: no restart reads it.
     pub fn swap_compact_file(&mut self) -> io::Result<()> {
-        Self::swap_temp_into_place(&self.path)?;
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
+        let file = OpenOptions::new().append(true).open(self.path.with_extension("wal.tmp"))?;
+        fs::rename(self.path.with_extension("wal.tmp"), &self.path)?;
+        // (The old writer's fd points at the unlinked pre-rename inode; its drop-flush goes nowhere
+        // visible.)
         self.writer = BufWriter::new(file);
         self.appends_since_compact = 0;
-        // The rewrite replaced whatever tail a failed flush left behind, so the WAL is clean
-        // again. (The old writer's fd points at the unlinked pre-rename inode; its drop-flush
-        // goes nowhere visible.)
+        // Poisoned until the rename is durable: a power loss could still bring the old file back,
+        // without whatever was acknowledged into the new one. Clean after that, since the rewrite
+        // also replaced any tail a failed flush left behind.
+        self.poisoned = true;
+        Self::sync_directory(&self.path)?;
         self.poisoned = false;
         Ok(())
     }
@@ -276,13 +282,12 @@ impl Wal {
         Ok(Self::scan(path)?.0)
     }
 
-    /// Rename the staged temp file over the WAL and make the rename itself durable.
+    /// Make a rename over `path` durable.
     ///
     /// POSIX makes a rename durable only once the containing directory is synced; without that a
     /// power loss can resurrect the pre-rename inode, losing every record acked to the new file.
     /// Shared by compaction and by the format upgrade, which need identical guarantees.
-    fn swap_temp_into_place(path: &Path) -> io::Result<()> {
-        fs::rename(path.with_extension("wal.tmp"), path)?;
+    fn sync_directory(path: &Path) -> io::Result<()> {
         let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
         File::open(dir.unwrap_or(Path::new(".")))?.sync_all()
     }
@@ -987,6 +992,45 @@ mod tests {
         assert_eq!(replayed, compacted_events);
 
         let _ = fs::remove_file(&path);
+    }
+
+    /// A swap that fails must leave the log either usable or refusing writes. Going on with the old
+    /// file after the rename would acknowledge writes into a file no restart ever reads.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_swap_never_acknowledges_a_write_that_a_restart_loses() {
+        use std::os::unix::fs::PermissionsExt;
+        let set_mode = |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        let dir = tmp_path("swap_failure");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tenant.wal");
+        let tmp = path.with_extension("wal.tmp");
+        let (first, second, third) = (sample_event(), sample_event(), sample_event());
+        let mut wal = Wal::open(&path).unwrap();
+        wal.append(&first).unwrap();
+
+        // The new file cannot be written to: the old one stays in place and in use.
+        Wal::write_compact_file(&path, std::slice::from_ref(&first)).unwrap();
+        set_mode(&tmp, 0o444);
+        wal.swap_compact_file().expect_err("the new file is read-only");
+        wal.append(&second).unwrap();
+        assert_eq!(Wal::replay(&path).unwrap(), vec![first.clone(), second.clone()]);
+        fs::remove_file(&tmp).unwrap();
+
+        // The rename works but the directory cannot be opened to make it durable.
+        Wal::write_compact_file(&path, &[first.clone(), second.clone()]).unwrap();
+        set_mode(&dir, 0o300);
+        let swapped = wal.swap_compact_file();
+        let appended = wal.append(&third);
+        set_mode(&dir, 0o700);
+        swapped.expect_err("the directory is unreadable");
+        appended.expect_err("a rename that may not survive a power loss takes no more writes");
+
+        wal.recover().unwrap();
+        wal.append(&third).unwrap();
+        assert_eq!(Wal::replay(&path).unwrap(), vec![first, second, third]);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

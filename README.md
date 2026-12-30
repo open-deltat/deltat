@@ -140,7 +140,9 @@ DELETE FROM bookings WHERE id = '01J...';
 
 Temporary segments that auto-expire. `expires_at` is a request: the server clamps it to its own
 clock plus `DELTAT_MAX_HOLD_TTL_MS` (default 1 hour), so a skewed client clock can never squat a
-span indefinitely. Read the hold back with `SELECT * FROM holds` to see the effective expiry.
+span indefinitely. Read the hold back with `SELECT * FROM holds WHERE id = '01J...'` to see the
+effective expiry; `bookings` can be read by id too. If the connection drops before a write is answered,
+send the same write again with the same ids before you read: the first one may still be on its way.
 
 ```sql
 -- Hold for 15 minutes

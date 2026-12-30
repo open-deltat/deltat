@@ -172,7 +172,7 @@ async fn commit_holds_books_nothing_when_one_hold_lost_its_span() {
         .await
         .unwrap_err();
 
-    assert!(matches!(err, EngineError::Conflict(_)), "got {err:?}");
+    assert!(matches!(err, EngineError::HoldExpired(id) if id == lapsed), "got {err:?}");
     assert_eq!(held(&engine, r[0]).await, vec![keep], "the healthy hold stays held, uncommitted");
     assert!(booked(&engine, r[0]).await.is_empty());
     assert_eq!(booked(&engine, r[1]).await.len(), 1, "only the competitor's booking");
