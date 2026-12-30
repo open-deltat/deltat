@@ -6,6 +6,17 @@ All notable changes to deltat are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- **A damaged record length no longer cuts off the bookings behind it.** If the length of a record in the
+  last megabyte of the log was damaged, opening the log took everything from there on for a torn last
+  write and removed it for good. The log is now refused and left as it was, as for any other damage in
+  the middle.
+- **A write refused because the disk failed no longer comes back.** Its record could be whole in the log
+  although its caller had been told it failed, and the rebuilt tenant then showed that booking.
+- **A full disk stays as full as the data makes it.** A compaction that ran out of space left its
+  half-written copy behind, which took the last free space. It is now removed, also after a crash.
+- **Zeros at the end of the log after a power loss no longer keep a tenant from opening.**
+
 ## [0.6.0] - 2026-12-30
 
 The WAL format is unchanged (still 2): 0.5.0 can read what this release writes, so rolling back needs

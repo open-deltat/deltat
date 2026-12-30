@@ -227,7 +227,7 @@ impl Writer {
     fn append_and_sync(&mut self, events: &[&Event]) -> io::Result<()> {
         #[cfg(test)]
         if self.faults.fail_next_flush.swap(false, Ordering::Relaxed) {
-            return Err(io::Error::other("injected flush failure"));
+            crate::wal::fail_next_fsync();
         }
         let appended = events.iter().try_for_each(|event| {
             self.wal.append_buffered(event).inspect_err(|_| {
@@ -242,12 +242,13 @@ impl Writer {
         appended.and(flushed)
     }
 
-    /// Stop the tenant after a failed flush. The torn tail is still cut back to the last good
-    /// record, so the rebuild that follows replays a clean log.
+    /// Stop the tenant after a failed flush. What failed is cut from the log first, because the
+    /// rebuild may start the moment anyone sees the stop: it would replay what was refused, and a cut
+    /// after it could take away what the rebuilt tenant has written.
     fn stop(&mut self) {
+        recover_wal(&mut self.wal);
         self.failed.store(true, Ordering::Release);
         tracing::error!("WAL flush failed; the tenant refuses writes until it is rebuilt from its log");
-        recover_wal(&mut self.wal);
     }
 
     /// Only acked events are recorded: a failed flush was reported lost to its callers, so
@@ -296,9 +297,8 @@ fn copy(result: &io::Result<()>) -> io::Result<()> {
     result.as_ref().map(|_| ()).map_err(|e| io::Error::new(e.kind(), e.to_string()))
 }
 
-/// A failed flush may leave a torn record on disk. Discard the buffer and cut the file back to the
-/// last good record boundary, so the rebuild that follows the stop replays a clean log. A failed
-/// recovery leaves the WAL poisoned as well, which the gauge reports.
+/// Cut what a failed flush left in the log. A failed recovery leaves the WAL poisoned, which the
+/// gauge reports.
 fn recover_wal(wal: &mut Wal) {
     match wal.recover() {
         Ok(()) => wal_poisoned_gauge(wal).set(0.0),
