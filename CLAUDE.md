@@ -16,6 +16,9 @@ When a change has a failure mode, choose the direction that shows **less** avail
 briefly seeing an allocation that a later crash loses is acceptable. A reader seeing a slot as free
 when it is held is not. State the direction explicitly in the PR.
 
+That covers lists and free time. A refusal because an id is gone or taken, and a lookup of one hold or
+booking by its id, must be true after a crash too (INV-12).
+
 ## Read this before touching that
 
 | If the change touches | Read first |

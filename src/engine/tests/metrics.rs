@@ -231,7 +231,7 @@ fn wal_errors_counted_on_poisoned_append_and_flush() {
             wal,
             recording: None,
             notify: Arc::new(NotifyHub::new()),
-            failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            state: tokio::sync::watch::Sender::new(LogState::Flushed(0)),
             faults: Arc::default(),
         };
         block_on(async {
@@ -241,7 +241,7 @@ fn wal_errors_counted_on_poisoned_append_and_flush() {
 
             // The failure stopped the tenant, which would refuse the next write before touching
             // the WAL. Clear it to reach the atomic path's own append and flush.
-            writer.failed.store(false, std::sync::atomic::Ordering::Release);
+            writer.state.send_replace(LogState::Flushed(0));
             let (tx, mut rx) = oneshot::channel();
             writer
                 .handle(WalCommand::AppendAtomic { events: vec![create_event()], announce: Vec::new(), response: tx })
