@@ -31,7 +31,7 @@ use tokio_util::codec::Framed;
 use ulid::Ulid;
 
 use crate::auth::{DeltaTAuthSource, DeltaTStartupHandler};
-use crate::engine::Engine;
+use crate::engine::{Blocker, Engine};
 use crate::limits::{
     COUNTER_OFFER_MAX, MAX_PARAMS, MAX_QUERY_LEN, MAX_SUBSCRIPTIONS_PER_CONNECTION, NOTIFY_QUEUE_PER_CONNECTION,
 };
@@ -492,44 +492,20 @@ impl DeltaTHandler {
                 }))
             }
             Command::SelectBookings { resource_id, filters } => {
-                let bookings = engine.get_bookings(resource_id, &filters).await?;
-                Ok(encode_rows(Arc::new(in_format(bookings_schema(), format)?), bookings, |e, b| {
-                    e.encode_field(&b.id.to_string())?;
-                    e.encode_field(&b.resource_id.to_string())?;
-                    e.encode_field(&b.start)?;
-                    e.encode_field(&b.end)?;
-                    e.encode_field(&b.label)
-                }))
+                Ok(encode_bookings(engine.get_bookings(resource_id, &filters).await?, format)?)
             }
             Command::SelectHolds { resource_id, filters } => {
-                let holds = engine.get_holds(resource_id, &filters).await?;
-                Ok(encode_rows(Arc::new(in_format(holds_schema(), format)?), holds, |e, h| {
-                    e.encode_field(&h.id.to_string())?;
-                    e.encode_field(&h.resource_id.to_string())?;
-                    e.encode_field(&h.start)?;
-                    e.encode_field(&h.end)?;
-                    e.encode_field(&h.expires_at)
-                }))
+                Ok(encode_holds(engine.get_holds(resource_id, &filters).await?, format)?)
             }
+            Command::SelectBooking { id } => {
+                Ok(encode_bookings(engine.get_booking(id).await.into_iter().collect(), format)?)
+            }
+            Command::SelectHold { id } => Ok(encode_holds(engine.get_hold(id).await.into_iter().collect(), format)?),
             Command::SelectBookingsMulti { resource_ids, filters } => {
-                let bookings = engine.get_bookings_multi(&resource_ids, &filters).await?;
-                Ok(encode_rows(Arc::new(in_format(bookings_schema(), format)?), bookings, |e, b| {
-                    e.encode_field(&b.id.to_string())?;
-                    e.encode_field(&b.resource_id.to_string())?;
-                    e.encode_field(&b.start)?;
-                    e.encode_field(&b.end)?;
-                    e.encode_field(&b.label)
-                }))
+                Ok(encode_bookings(engine.get_bookings_multi(&resource_ids, &filters).await?, format)?)
             }
             Command::SelectHoldsMulti { resource_ids, filters } => {
-                let holds = engine.get_holds_multi(&resource_ids, &filters).await?;
-                Ok(encode_rows(Arc::new(in_format(holds_schema(), format)?), holds, |e, h| {
-                    e.encode_field(&h.id.to_string())?;
-                    e.encode_field(&h.resource_id.to_string())?;
-                    e.encode_field(&h.start)?;
-                    e.encode_field(&h.end)?;
-                    e.encode_field(&h.expires_at)
-                }))
+                Ok(encode_holds(engine.get_holds_multi(&resource_ids, &filters).await?, format)?)
             }
             Command::Listen { channel } => {
                 let resource_id = Self::parse_channel_resource_id(&channel)?;
@@ -630,6 +606,26 @@ fn in_format(schema: Vec<FieldInfo>, format: &Format) -> PgWireResult<Vec<FieldI
             FieldInfo::new(f.name().into(), f.table_id(), f.column_id(), f.datatype().clone(), format.format_for(i))
         })
         .collect())
+}
+
+fn encode_bookings(bookings: Vec<BookingInfo>, format: &Format) -> PgWireResult<Vec<Response>> {
+    Ok(encode_rows(Arc::new(in_format(bookings_schema(), format)?), bookings, |e, b| {
+        e.encode_field(&b.id.to_string())?;
+        e.encode_field(&b.resource_id.to_string())?;
+        e.encode_field(&b.start)?;
+        e.encode_field(&b.end)?;
+        e.encode_field(&b.label)
+    }))
+}
+
+fn encode_holds(holds: Vec<HoldInfo>, format: &Format) -> PgWireResult<Vec<Response>> {
+    Ok(encode_rows(Arc::new(in_format(holds_schema(), format)?), holds, |e, h| {
+        e.encode_field(&h.id.to_string())?;
+        e.encode_field(&h.resource_id.to_string())?;
+        e.encode_field(&h.start)?;
+        e.encode_field(&h.end)?;
+        e.encode_field(&h.expires_at)
+    }))
 }
 
 fn availability_schema() -> Vec<FieldInfo> {
@@ -1337,8 +1333,8 @@ struct RefusalDetail<'a> {
     deltat: u8,
     kind: &'a str,
     sqlstate: &'a str,
-    /// Whether retrying the SAME span could succeed. False for a schedule refusal, which carries
-    /// alternatives precisely because the original span will never work.
+    /// Whether retrying the SAME span could succeed. False when the calendar is closed then, which
+    /// carries alternatives precisely because the original span will never work.
     retry_same_span: bool,
     /// Always false, and stated rather than implied. A reader that skipped straight to
     /// `alternatives` must not be able to conclude something was set aside for them.
@@ -1350,6 +1346,10 @@ struct RefusalDetail<'a> {
     /// `"unscheduled"` means the resource publishes no opening hours, so there were no windows to
     /// enumerate. It does not mean the calendar is full.
     schedule: &'a str,
+    /// `"hold"` or `"booking"`: what takes up the requested span. Absent when nothing does and when
+    /// the calendar is closed then. An addition to version 1, so a client must treat it as optional.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blocked_by: Option<&'a str>,
     alternatives: Vec<SpanJson>,
 }
 
@@ -1380,15 +1380,15 @@ fn engine_err(
     metrics::counter!(crate::observability::ENGINE_ERRORS_TOTAL, "kind" => e.kind()).increment(1);
     let mut info = ErrorInfo::new("ERROR".into(), e.sqlstate().into(), e.to_string());
 
-    // Nothing to say means nothing on the wire. A refusal on a scheduled resource with no free
-    // span emits no DETAIL at all, so absence is already a legal state that every client and every
-    // kernel version has to tolerate. That is what makes the kill switch and version skew safe.
+    // Nothing to say means nothing on the wire. A refusal by a booking on a scheduled resource with
+    // no free span emits no DETAIL at all, so absence is already a legal state that every client and
+    // every kernel version has to tolerate. That is what makes the kill switch and version skew safe.
     if let Some(offer) = offer.filter(|o| o.has_content()) {
         let detail = RefusalDetail {
             deltat: 1,
             kind: e.kind(),
             sqlstate: e.sqlstate(),
-            retry_same_span: e.is_retryable(),
+            retry_same_span: offer.open,
             reserved: false,
             as_of: offer.as_of,
             resource_id: resource_id.map(|r| r.to_string()),
@@ -1397,6 +1397,7 @@ fn engine_err(
                 end: offer.requested.end,
             },
             schedule: if offer.unscheduled { "unscheduled" } else { "known" },
+            blocked_by: offer.blocked_by.map(Blocker::label),
             alternatives: offer
                 .alternatives
                 .iter()
@@ -1407,7 +1408,11 @@ fn engine_err(
         // C-string field on the wire and misparse every field after it.
         if let Ok(json) = serde_json::to_string(&detail) {
             let n = offer.alternatives.len();
-            info.hint = Some(if n == 0 {
+            info.hint = Some(if n == 0 && !offer.unscheduled {
+                "Nothing was found free in the days after that time, but a hold is in the way of it. \
+                 The time may open again when that hold ends."
+                    .to_string()
+            } else if n == 0 {
                 "This calendar publishes no opening hours, so there are no windows to list. \
                  It still accepts bookings; pick a time and place a hold."
                     .to_string()
@@ -2360,6 +2365,8 @@ mod tests {
             as_of: 500,
             alternatives: vec![Span::new(3_000, 4_000), Span::new(5_000, 6_000)],
             unscheduled: false,
+            open: true,
+            blocked_by: None,
         };
         let rid = Ulid::new();
         let err = engine_err(
@@ -2395,6 +2402,8 @@ mod tests {
             as_of: 500,
             alternatives: vec![Span::new(9_000, 10_000)],
             unscheduled: false,
+            open: false,
+            blocked_by: None,
         };
         let err = engine_err(
             crate::engine::EngineError::ClosedBySchedule {
@@ -2425,6 +2434,8 @@ mod tests {
             as_of: 500,
             alternatives: vec![],
             unscheduled: true,
+            open: true,
+            blocked_by: None,
         };
         let err = engine_err(
             crate::engine::EngineError::Conflict(Ulid::nil()),

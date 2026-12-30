@@ -13,6 +13,9 @@ pub type Ms = i64;
 /// One resource as carried by a (batch) create: `(id, parent_id, name, capacity, buffer_after)`.
 pub type ResourceRow = (Ulid, Option<Ulid>, Option<String>, u32, Option<Ms>);
 
+/// One rule as carried by a (batch) insert: `(id, resource_id, span, blocking)`.
+pub type RuleRow = (Ulid, Ulid, Span, bool);
+
 /// Half-open interval `[start, end)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Span {

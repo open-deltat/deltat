@@ -609,13 +609,78 @@ async fn engine_commit_hold_rejects_when_span_booked_after_expiry() {
         .await
         .unwrap();
 
-    // Committing the lapsed hold must NOT double-book: the conflict check (excluding the hold)
-    // still sees the competitor's booking.
+    // Committing the lapsed hold must NOT double-book.
     let err = engine.commit_hold(hid, Ulid::new(), None).await.unwrap_err();
-    assert!(matches!(err, EngineError::Conflict(_)));
+    assert!(matches!(err, EngineError::HoldExpired(id) if id == hid), "got {err:?}");
     // And nothing partially applied: still exactly one booking, and the lapsed hold is untouched.
     assert_eq!(engine.get_bookings(rid, &[]).await.unwrap().len(), 1);
     assert_eq!(engine.get_holds(rid, &[]).await.unwrap().len(), 1);
+}
+
+/// Nobody took the span, so nothing but the expiry can refuse this. Without the check the outcome
+/// depended on whether the reaper's next sweep came before the commit.
+#[tokio::test]
+async fn engine_commit_hold_rejects_an_expired_hold_the_reaper_has_not_swept() {
+    let clock = Arc::new(TestClock::new(1_000));
+    let engine =
+        Engine::with_clock(test_wal_path("commit_hold_unswept.wal"), Arc::new(NotifyHub::new()), clock.clone())
+            .unwrap();
+    let rid = Ulid::new();
+    engine.create_resource(rid, None, None, 1, None).await.unwrap();
+    let (in_time, late) = (Ulid::new(), Ulid::new());
+    engine.place_hold(in_time, rid, Span::new(H, 2 * H), 2_000).await.unwrap();
+    engine.place_hold(late, rid, Span::new(2 * H, 3 * H), 2_000).await.unwrap();
+
+    clock.set(1_999);
+    engine.commit_hold(in_time, Ulid::new(), None).await.expect("a hold is good until its last millisecond");
+
+    // Exactly at expires_at a hold no longer counts (AVAIL-11), here as in availability.
+    clock.set(2_000);
+    let err = engine.commit_hold(late, Ulid::new(), None).await.unwrap_err();
+
+    assert!(matches!(err, EngineError::HoldExpired(id) if id == late), "got {err:?}");
+    assert_eq!(engine.get_bookings(rid, &[]).await.unwrap().len(), 1);
+}
+
+/// INV-01 when the clock steps back (an NTP correction): the hold ran out, someone else booked its
+/// span, and then the hold looks live again. Only the conflict check stands between that and a
+/// double booking.
+#[tokio::test]
+async fn engine_commit_hold_never_double_books_when_the_clock_steps_back() {
+    let clock = Arc::new(TestClock::new(100));
+    let engine =
+        Engine::with_clock(test_wal_path("commit_hold_clock_back.wal"), Arc::new(NotifyHub::new()), clock.clone())
+            .unwrap();
+    let (rid, hold) = (Ulid::new(), Ulid::new());
+    let span = Span::new(H, 2 * H);
+    engine.create_resource(rid, None, None, 1, None).await.unwrap();
+    engine.place_hold(hold, rid, span, 200).await.unwrap();
+    clock.set(201);
+    engine.confirm_booking(Ulid::new(), rid, span, None).await.expect("the hold ran out");
+
+    clock.set(150);
+    let err = engine.commit_hold(hold, Ulid::new(), None).await.unwrap_err();
+
+    assert!(matches!(err, EngineError::Conflict(_)), "got {err:?}");
+    assert_eq!(engine.get_bookings(rid, &[]).await.unwrap().len(), 1);
+}
+
+/// The sweep must not change the answer: a swept hold is unknown before its booking id is looked at.
+#[tokio::test]
+async fn engine_commit_hold_reports_the_expiry_before_a_reused_booking_id() {
+    let clock = Arc::new(TestClock::new(0));
+    let engine =
+        Engine::with_clock(test_wal_path("commit_hold_expired_reused.wal"), Arc::new(NotifyHub::new()), clock.clone())
+            .unwrap();
+    let (rid, hold, taken_id) = (Ulid::new(), Ulid::new(), Ulid::new());
+    engine.create_resource(rid, None, None, 1, None).await.unwrap();
+    engine.confirm_booking(taken_id, rid, Span::new(3 * H, 4 * H), None).await.unwrap();
+    engine.place_hold(hold, rid, Span::new(H, 2 * H), 1).await.unwrap();
+    clock.set(1);
+
+    let err = engine.commit_hold(hold, taken_id, None).await.unwrap_err();
+
+    assert!(matches!(err, EngineError::HoldExpired(id) if id == hold), "got {err:?}");
 }
 
 #[tokio::test]

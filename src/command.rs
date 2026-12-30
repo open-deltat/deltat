@@ -176,6 +176,15 @@ pub enum Command {
         resource_id: Ulid,
         filters: Vec<SpanFilter>,
     },
+    /// One booking or none, by its own id: how a caller whose repeated commit is refused finds out
+    /// whether the first one booked or the hold ran out.
+    SelectBooking {
+        id: Ulid,
+    },
+    /// `SelectBooking` for a hold.
+    SelectHold {
+        id: Ulid,
+    },
     SelectAvailability {
         resource_id: Ulid,
         start: Ms,

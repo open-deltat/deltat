@@ -319,6 +319,9 @@ fn parse_select(query: &ast::Query) -> Result<Command, SqlError> {
             Ok(Command::SelectRules { resource_id })
         }
         "bookings" => {
+            if let Some(id) = extract_own_id(select.selection.as_ref())? {
+                return Ok(Command::SelectBooking { id });
+            }
             let (ids, filters) = extract_resource_ids_filter(&select.selection)?;
             if let [resource_id] = ids[..] {
                 Ok(Command::SelectBookings { resource_id, filters })
@@ -327,6 +330,9 @@ fn parse_select(query: &ast::Query) -> Result<Command, SqlError> {
             }
         }
         "holds" => {
+            if let Some(id) = extract_own_id(select.selection.as_ref())? {
+                return Ok(Command::SelectHold { id });
+            }
             let (ids, filters) = extract_resource_ids_filter(&select.selection)?;
             if let [resource_id] = ids[..] {
                 Ok(Command::SelectHolds { resource_id, filters })
@@ -649,6 +655,19 @@ fn collect_single_resource_id(expr: &Expr, found: &mut Option<Ulid>) -> Result<(
         other => Err(SqlError::Unsupported(format!(
             "filter in WHERE clause: {other}"
         ))),
+    }
+}
+
+/// The id in a bookings/holds `WHERE id = X`, when that is the whole clause. Next to any other
+/// condition it is left to `extract_resource_ids_filter`, which refuses a filter on `id` by name.
+fn extract_own_id(selection: Option<&Expr>) -> Result<Option<Ulid>, SqlError> {
+    match conjuncts_of(selection)[..] {
+        [Expr::BinaryOp { left, op: ast::BinaryOperator::Eq, right }]
+            if expr_column_name(left).as_deref() == Some("id") =>
+        {
+            parse_ulid_expr(right).map(Some)
+        }
+        _ => Ok(None),
     }
 }
 
