@@ -185,6 +185,22 @@ async fn batch_capacity_accounts_for_committed_load() {
     assert_eq!(engine.get_bookings(rid, &[]).await.unwrap().len(), 4);
 }
 
+/// Time can already hold more than the capacity, once that was lowered. It is in the way of a batch
+/// that touches it, and of no other.
+#[tokio::test]
+async fn an_overfull_time_between_two_members_does_not_refuse_the_batch() {
+    let engine = Engine::new(test_wal_path("batch_beside_overfull.wal"), Arc::new(NotifyHub::new())).unwrap();
+    let rid = Ulid::new();
+    engine.create_resource(rid, None, None, 3, None).await.unwrap();
+    let batch = |spans: &[(Ms, Ms)]| spans.iter().map(|(from, to)| (Ulid::new(), rid, Span::new(*from, *to), None)).collect();
+    engine.batch_confirm_bookings(batch(&[(2000, 3000); 3])).await.unwrap();
+    engine.update_resource(rid, None, Some(2), None).await.unwrap();
+
+    let touching = engine.batch_confirm_bookings(batch(&[(0, 1000), (2500, 3500)])).await;
+    assert!(touching.is_err(), "one member lies on the overfull time");
+    engine.batch_confirm_bookings(batch(&[(0, 2000), (3000, 4000)])).await.expect("both members have room");
+}
+
 #[tokio::test]
 async fn batch_capacity_u32_max_does_not_overflow() {
     // Capacity is untrusted (parse_u32 accepts 4294967295). The batch check computes
