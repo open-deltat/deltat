@@ -81,10 +81,10 @@ async fn gc_with_unbounded_retention_does_not_underflow() {
 
     // A huge retention saturates the cutoff to i64::MIN, so nothing is old enough: collect nothing
     // rather than panic or over-collect.
-    assert_eq!(engine.gc_past_intervals(engine.now_ms(), i64::MAX), 0);
+    assert_eq!(engine.gc_past_intervals(engine.now_ms(), i64::MAX).await.unwrap(), 0);
     // Zero retention puts the cutoff at now, so the past booking is collected. This proves the
     // assertion above distinguishes correct saturation from accidental over- or under-collection.
-    assert_eq!(engine.gc_past_intervals(engine.now_ms(), 0), 1);
+    assert_eq!(engine.gc_past_intervals(engine.now_ms(), 0).await.unwrap(), 1);
 }
 
 #[tokio::test]
