@@ -82,7 +82,7 @@ are stale w.r.t. HEAD (see GAP-08). This doc is authoritative where they conflic
 - **MODEL-09** ❌ No business data in the kernel (specialty, price, photo, category, lat/lng, payment, reputation).
 - **MODEL-10** 📋 Optional **`booking_group: Ulid`** correlation id on booking events → multi-resource bookings cancellable/queryable as one unit (GAP-01/GAP-09).
 - **MODEL-11** ✅ The WAL/event vocabulary is **exactly 10 flat `Event` variants**: ResourceCreated/Updated/Deleted, RuleAdded/Updated/Removed, HoldPlaced/Released, BookingConfirmed/Cancelled (`model.rs:131-184`). No Schedule event.
-- **MODEL-12** ✅ Entity IDs are **caller-supplied Ulids**; the engine never mints an id inside a mutation (no `Ulid::new()` in `engine/mutations.rs`).
+- **MODEL-12** ✅ Entity IDs are **caller-supplied Ulids**; the engine never mints an id inside a mutation (no `Ulid::new()` in `engine/mutations.rs`). A rule, hold or booking id belongs to one thing on one resource, also when two clients use it at the same moment on different resources (`two_rules_with_one_id_on_two_resources`, `a_rule_and_a_booking_with_one_id_on_two_resources`).
 - **MODEL-13** ✅ `ResourceState.intervals` is one unified `Vec` sorted by `span.start`; insert `O(log n)` (binary_search), remove `O(n)` linear by id (`model.rs:83,99-114`). *(ENG-06 replaces this with a tree.)*
 
 ---

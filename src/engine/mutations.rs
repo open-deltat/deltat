@@ -168,18 +168,6 @@ impl Engine {
         Ok(())
     }
 
-    /// An entity id is claimed exactly once, across every resource.
-    ///
-    /// Nothing downstream catches a reuse. `check_no_conflict` skips expired holds and never
-    /// runs at all for a disjoint span, `add_rule` has no conflict check, and
-    /// `insert_interval` does not dedupe. A client retrying with the same id therefore used to
-    /// insert a SECOND interval carrying it; removing one copy unmaps `entity_to_resource` and
-    /// strands the other beyond the reach of release, commit, cancel and the reaper, where it
-    /// holds a slot against `MAX_INTERVALS_PER_RESOURCE` and replays from the WAL forever.
-    ///
-    /// Retries are the normal behaviour of the agent clients this is built for, so this is a
-    /// live path and not a theoretical one. Call it under the resource write guard so two
-    /// concurrent retries on the same resource serialise against each other.
     /// Build the refusal, computing alternatives under the guard that just refused.
     ///
     /// Taking `&ResourceState` (which the guard derefs to) rather than the guard itself is what
@@ -216,11 +204,42 @@ impl Engine {
         }
     }
 
+    /// An entity id is claimed exactly once, across every resource.
+    ///
+    /// Nothing downstream catches a reuse. `check_no_conflict` skips expired holds and never
+    /// runs at all for a disjoint span, `add_rule` has no conflict check, and
+    /// `insert_interval` does not dedupe. A client retrying with the same id therefore used to
+    /// insert a SECOND interval carrying it; removing one copy unmaps `entity_to_resource` and
+    /// strands the other beyond the reach of release, commit, cancel and the reaper, where it
+    /// holds a slot against `MAX_INTERVALS_PER_RESOURCE` and replays from the WAL forever.
+    ///
+    /// Retries are the normal behaviour of the agent clients this is built for, so this is a
+    /// live path and not a theoretical one. Call it under the resource write guard so two
+    /// concurrent retries on the same resource serialise against each other, and before the other
+    /// checks, so a retry hears that its id is taken and not that it conflicts with itself. It cannot
+    /// see a write in flight on another resource, which is what `claim_new_ids` is for.
     fn reject_reused_id(&self, id: Ulid) -> Result<(), EngineError> {
         match self.store.get_resource_for_entity(&id) {
             Some(_) => Err(EngineError::AlreadyExists(id)),
             None => Ok(()),
         }
+    }
+
+    /// Give every id these single-resource events introduce to its resource, or none of them if one is
+    /// taken. Two resources have two locks, so only taking the id in one step keeps two writes that
+    /// carry the same one apart.
+    ///
+    /// Call it after the last check and right before the append: from there only a failed log can stop
+    /// the write, and that stops the tenant, so an id is never left claimed for nothing.
+    pub(super) fn claim_new_ids(&self, events: &[Event]) -> Result<(), EngineError> {
+        let new: Vec<(Ulid, Ulid)> = events.iter().filter_map(introduced_id).collect();
+        let Some(taken) = new.iter().position(|(id, resource_id)| !self.store.claim_entity(*id, *resource_id)) else {
+            return Ok(());
+        };
+        for (id, _) in &new[..taken] {
+            self.store.unmap_entity(id);
+        }
+        Err(EngineError::AlreadyExists(new[taken].0))
     }
 
     pub async fn add_rule(
@@ -322,6 +341,7 @@ impl Engine {
             .into_iter()
             .map(|(id, resource_id, span, blocking)| Event::RuleAdded { id, resource_id, span, blocking })
             .collect();
+        self.claim_new_ids(&events)?;
         self.wal_append_all(events.clone()).await?;
         for event in &events {
             if let Some(resource_id) = super::event_resource_id(event)
@@ -707,6 +727,7 @@ impl Engine {
         announce: Vec<Announcement>,
     ) -> Result<(), EngineError> {
         let changes: Vec<Event> = records.iter().flat_map(Event::per_resource).collect();
+        self.claim_new_ids(&changes)?;
         let outcome = self
             .queue(|response| WalCommand::append(records, announce, response))
             .await?;
@@ -1070,6 +1091,16 @@ impl Engine {
             return 0;
         }
         rx.await.unwrap_or(0)
+    }
+}
+
+/// The id a single-resource event gives to something new, and the resource it is on.
+fn introduced_id(event: &Event) -> Option<(Ulid, Ulid)> {
+    match event {
+        Event::RuleAdded { id, resource_id, .. }
+        | Event::HoldPlaced { id, resource_id, .. }
+        | Event::BookingConfirmed { id, resource_id, .. } => Some((*id, *resource_id)),
+        _ => None,
     }
 }
 

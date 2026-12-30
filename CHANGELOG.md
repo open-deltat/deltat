@@ -35,6 +35,9 @@ All notable changes to deltat are documented here. The format follows
   be used again. It now gets the usual not-found error.
 - **The ids on a deleted resource stay free after a restart.** The running server freed them; a restart
   took them back for good, so using one again was refused as already existing.
+- **One id can no longer end up on two resources.** Two writes with the same id for a rule, hold or
+  booking, sent at the same moment to different resources, could both be answered OK. Cancelling or
+  removing by that id then reached only one of the two. The second is now refused as already existing.
 - **A log compaction can no longer lose a new resource or bring back a deleted one.** A resource
   created or deleted in the instant between its disk write and its change in memory was missed when a
   compaction started right then. The running server still answered correctly; after the next restart
