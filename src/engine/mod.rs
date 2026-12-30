@@ -100,10 +100,12 @@ impl WalCommand {
     }
 }
 
-/// Faults a test can inject into the writer: a delay before each flush, and one failed flush.
+/// Faults a test can inject into the writer: a delay before each flush, and one failed flush. Also
+/// counts the flushes, so a test of how often a write waits for the disk needs no stopwatch.
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct WalFaults {
+    pub(crate) flushes: std::sync::atomic::AtomicUsize,
     pub(crate) delay_ms: std::sync::atomic::AtomicU64,
     pub(crate) fail_next_flush: std::sync::atomic::AtomicBool,
 }
@@ -205,6 +207,7 @@ impl Writer {
         }
         #[cfg(test)]
         {
+            self.faults.flushes.fetch_add(1, Ordering::Relaxed);
             let delay = self.faults.delay_ms.load(Ordering::Relaxed);
             if delay > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(delay)).await;

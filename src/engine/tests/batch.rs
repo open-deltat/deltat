@@ -2,13 +2,10 @@
 //! row is refused. A calendar import is thousands of rules, and a flush for each made it crawl.
 
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
 
 use crate::engine::*;
 use crate::limits::*;
 use super::helpers::*;
-
-const SLOW_SYNC: Duration = Duration::from_millis(40);
 
 fn engine(name: &str) -> Engine {
     Engine::new(test_wal_path(name), Arc::new(NotifyHub::new())).unwrap()
@@ -26,14 +23,36 @@ async fn rule_count(engine: &Engine, rid: Ulid) -> usize {
     engine.get_rules(rid).await.unwrap().len()
 }
 
-/// How many flushes `work` waited for, on a disk slow enough that nothing else counts.
-async fn flushes(engine: &Engine, work: impl Future<Output = Result<(), EngineError>>) -> u128 {
-    engine.wal_faults.delay_ms.store(SLOW_SYNC.as_millis() as u64, Ordering::Relaxed);
-    let started = Instant::now();
+/// How many flushes `work` waited for.
+async fn flushes(engine: &Engine, work: impl Future<Output = Result<(), EngineError>>) -> usize {
+    let before = engine.wal_faults.flushes.load(Ordering::Relaxed);
     work.await.unwrap();
-    let elapsed = started.elapsed();
-    engine.wal_faults.delay_ms.store(0, Ordering::Relaxed);
-    elapsed.as_millis() / SLOW_SYNC.as_millis()
+    engine.wal_faults.flushes.load(Ordering::Relaxed) - before
+}
+
+/// Neither shown nor announced until it is on disk: a rule or a resource that a failed flush lost
+/// must not have been seen by anyone.
+#[tokio::test]
+async fn a_batch_that_never_reached_the_disk_is_never_seen() {
+    let engine = engine("batch_failed_flush.wal");
+    let rid = resources(&engine, 1).await[0];
+    let mut heard = engine.notify.subscribe(rid);
+    engine.wal_faults.fail_next_flush.store(true, Ordering::Relaxed);
+
+    let rules = engine.batch_add_rules(vec![
+        (Ulid::new(), rid, Span::new(0, H), false),
+        (Ulid::new(), rid, Span::new(2 * H, 3 * H), true),
+    ]);
+    let refused = rules.await;
+
+    assert!(matches!(refused, Err(EngineError::WalError(_))), "got {refused:?}");
+    assert_eq!(rule_count(&engine, rid).await, 0);
+    assert!(heard.try_recv().is_err(), "a lost rule was announced");
+
+    // The tenant is stopped by now, so this flush fails as well.
+    let refused = engine.batch_create_resources(vec![(Ulid::new(), Some(rid), None, 1, None)]).await;
+    assert!(matches!(refused, Err(EngineError::WalError(_))), "got {refused:?}");
+    assert_eq!(engine.store.resource_ids(), vec![rid]);
 }
 
 // ── Rules ────────────────────────────────────────────────────────
@@ -46,10 +65,7 @@ async fn a_batch_of_rules_waits_for_the_disk_once() {
         .map(|i| (Ulid::new(), ids[i % 4], Span::new(i as Ms * H, (i as Ms + 1) * H), false))
         .collect();
 
-    let waited = flushes(&engine, engine.batch_add_rules(rules)).await;
-
-    // 40 flushes before. The slack is for a busy machine, not for a second flush per rule.
-    assert!(waited < 10, "40 rules waited for {waited} flushes");
+    assert_eq!(flushes(&engine, engine.batch_add_rules(rules)).await, 1);
     for id in ids {
         assert_eq!(rule_count(&engine, id).await, 10);
     }
@@ -187,9 +203,7 @@ async fn a_batch_of_resources_waits_for_the_disk_once() {
         .chain((0..39).map(|_| (Ulid::new(), Some(parent), None, 1, None)))
         .collect();
 
-    let waited = flushes(&engine, engine.batch_create_resources(rows)).await;
-
-    assert!(waited < 10, "40 resources waited for {waited} flushes");
+    assert_eq!(flushes(&engine, engine.batch_create_resources(rows)).await, 1);
     assert_eq!(engine.store.get_children(&parent).len(), 39);
 }
 

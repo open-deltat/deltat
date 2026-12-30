@@ -331,7 +331,8 @@ impl Engine {
         }
 
         // A crash in the middle of the write can keep the first records and lose the rest. Closing
-        // rules go first, so what is kept can only show less time than was asked for, never more.
+        // rules go first, so no opening rule is kept without the closings meant to cut into it. (A
+        // lost opening can still leave a resource on its ancestor's wider hours.)
         rules.sort_by_key(|(.., blocking)| !blocking);
         let events: Vec<Event> = rules
             .into_iter()

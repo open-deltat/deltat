@@ -11,7 +11,10 @@ All notable changes to deltat are documented here. The format follows
   row. 1,000 rows took 3.0 s and now take about 10 ms (measured on an M3 Pro's SSD).
 - **Such a statement is now all or nothing.** A refused row used to leave the rows before it in place.
   One exception for rules: opening time on a resource after changing the rules of one of its ancestors
-  in the same statement writes the ancestor's part first, and that part stays if the rest is refused.
+  in the same statement first writes every rule listed before it, and those stay if a later one is
+  refused. A crash during the write can still keep the first rows; the caller then never got an answer.
+- **Listeners get such a statement's changes all at once**, as they do for a batch of bookings. One
+  that falls more than 256 changes behind gets the usual `Lagged` notification and should read again.
 
 ### Fixed
 - **A log compaction can no longer lose a new resource or bring back a deleted one.** A resource
