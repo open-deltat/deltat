@@ -52,6 +52,11 @@ All notable changes to deltat are documented here. The format follows
 - **`retry_same_span` in DETAIL is false whenever the calendar is closed for the refused span.** It
   used to be read from the kind of refusal, so a commit refused after the owner had closed the time
   said that asking again could work.
+- **Prepared queries return results in the format the client asked for.** Every column was sent as
+  text whatever Bind requested. A client that reads results in binary, such as `tokio-postgres`,
+  failed on `start`, `end` and other numbers, and read `blocking = false` on a rule as true without
+  an error. Clients that ask for text, and the simple protocol, get the same results as before. A
+  Bind that lists fewer result formats than the query has columns is now refused with `08P01`.
 
 ### Security
 - **Dependencies updated past known advisories** (`cargo update`, no `Cargo.toml` change). The

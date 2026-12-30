@@ -7,7 +7,7 @@ mod common;
 
 use common::{connect, data_rows, start_test_server};
 use tokio_postgres::types::{ToSql, Type};
-use tokio_postgres::Client;
+use tokio_postgres::{Client, Row};
 use ulid::Ulid;
 
 const INSERT_BOOKING: &str =
@@ -165,13 +165,95 @@ async fn prepared_availability_query_matches_simple_protocol() {
     assert_eq!(simple[1].get(1), Some("1400"));
     assert_eq!(simple[1].get(2), Some("2000"));
 
-    // The extended path must produce the same windows. start/end are INT8 and the server
-    // text-encodes rows regardless of the requested result format, so numeric cells are
-    // asserted via the simple protocol above and only VARCHAR cells are decoded here.
     assert_eq!(extended.len(), simple.len());
-    for row in &extended {
+    for (row, text) in extended.iter().zip(&simple) {
         assert_eq!(row.get::<_, String>("resource_id"), rid_s);
+        assert_eq!(Some(row.get::<_, i64>("start").to_string().as_str()), text.get("start"));
+        assert_eq!(Some(row.get::<_, i64>("end").to_string().as_str()), text.get("end"));
     }
+}
+
+/// tokio-postgres asks for every result column in binary, so a typed read only works when the
+/// server encodes what Bind requested. One read per result shape, NULLs and the boolean included.
+#[tokio::test]
+async fn prepared_reads_decode_typed_columns_in_binary() {
+    let (addr, _tm) = start_test_server().await;
+    let client = connect(addr, "test").await;
+    let parent = create_bookable_resource(&client).await.to_string();
+    let rid = Ulid::new().to_string();
+    let [open, closed, labelled, unlabelled, hold] = std::array::from_fn(|_| Ulid::new().to_string());
+    for sql in [
+        format!("INSERT INTO resources (id, parent_id, name, capacity, buffer_after) VALUES ('{rid}', '{parent}', 'Court 1', 1, 50)"),
+        format!(r#"INSERT INTO rules (id, resource_id, start, "end", blocking) VALUES ('{open}', '{rid}', 1000, 2000, false)"#),
+        format!(r#"INSERT INTO rules (id, resource_id, start, "end", blocking) VALUES ('{closed}', '{rid}', 1900, 2000, true)"#),
+        format!(r#"INSERT INTO bookings (id, resource_id, start, "end", label) VALUES ('{labelled}', '{rid}', 1000, 1100, 'Alex')"#),
+        format!(r#"INSERT INTO bookings (id, resource_id, start, "end") VALUES ('{unlabelled}', '{rid}', 1200, 1300)"#),
+        // The server clamps a far-future expiry to its own ceiling, so this hold stays live.
+        format!(r#"INSERT INTO holds (id, resource_id, start, "end", expires_at) VALUES ('{hold}', '{rid}', 1400, 1500, 32503680000000)"#),
+    ] {
+        client.batch_execute(&sql).await.unwrap();
+    }
+    let span = |row: &Row| (row.get::<_, i64>("start"), row.get::<_, i64>("end"));
+
+    // 50 of buffer after each allocation, and the blocking rule closes the day at 1900.
+    let free = vec![(1150, 1200), (1350, 1400), (1550, 1900)];
+    for sql in [
+        r#"SELECT * FROM availability WHERE resource_id = $1 AND start >= 1000 AND "end" <= 2000"#,
+        r#"SELECT * FROM availability WHERE resource_id IN ($1) AND start >= 1000 AND "end" <= 2000"#,
+        r#"SELECT * FROM availability WHERE resource_id IN ($1) AND min_available = 1 AND start >= 1000 AND "end" <= 2000"#,
+    ] {
+        let rows = client.query(sql, &[&rid]).await.unwrap();
+        assert_eq!(rows.iter().map(span).collect::<Vec<_>>(), free, "{sql}");
+    }
+
+    for sql in [
+        "SELECT * FROM bookings WHERE resource_id = $1",
+        "SELECT * FROM bookings WHERE resource_id IN ($1)",
+    ] {
+        let rows = client.query(sql, &[&rid]).await.unwrap();
+        let bookings: Vec<_> =
+            rows.iter().map(|r| (r.get("id"), span(r), r.get::<_, Option<&str>>("label"))).collect();
+        assert_eq!(
+            bookings,
+            vec![(labelled.as_str(), (1000, 1100), Some("Alex")), (unlabelled.as_str(), (1200, 1300), None)],
+            "{sql}"
+        );
+    }
+    let one = client.query_one("SELECT * FROM bookings WHERE id = $1", &[&unlabelled]).await.unwrap();
+    assert_eq!((one.get("id"), span(&one)), (unlabelled.as_str(), (1200, 1300)));
+
+    let text = data_rows(&client, &format!("SELECT * FROM holds WHERE resource_id = '{rid}'")).await;
+    for (sql, id) in [
+        ("SELECT * FROM holds WHERE resource_id = $1", &rid),
+        ("SELECT * FROM holds WHERE resource_id IN ($1)", &rid),
+        ("SELECT * FROM holds WHERE id = $1", &hold),
+    ] {
+        let rows = client.query(sql, &[id]).await.unwrap();
+        assert_eq!(rows.len(), 1, "{sql}");
+        assert_eq!((rows[0].get("id"), span(&rows[0])), (hold.as_str(), (1400, 1500)), "{sql}");
+        // Clamped by the server, so the only known value is the one the simple protocol reports.
+        let expires_at = rows[0].get::<_, i64>("expires_at").to_string();
+        assert_eq!(text[0].get("expires_at"), Some(expires_at.as_str()), "{sql}");
+    }
+
+    let rows = client.query("SELECT * FROM rules WHERE resource_id = $1", &[&rid]).await.unwrap();
+    let mut rules: Vec<_> = rows.iter().map(|r| (span(r), r.get::<_, bool>("blocking"))).collect();
+    rules.sort_unstable();
+    assert_eq!(rules, vec![((1000, 2000), false), ((1900, 2000), true)]);
+
+    let resource = |id: String| {
+        let client = &client;
+        async move { client.query_one("SELECT * FROM resources WHERE id = $1", &[&id]).await.unwrap() }
+    };
+    let child = resource(rid).await;
+    assert_eq!(child.get::<_, Option<&str>>("parent_id"), Some(parent.as_str()));
+    assert_eq!(child.get::<_, Option<&str>>("name"), Some("Court 1"));
+    assert_eq!(child.get::<_, i64>("capacity"), 1);
+    assert_eq!(child.get::<_, Option<i64>>("buffer_after"), Some(50));
+    let root = resource(parent).await;
+    assert_eq!(root.get::<_, Option<&str>>("parent_id"), None);
+    assert_eq!(root.get::<_, Option<&str>>("name"), None);
+    assert_eq!(root.get::<_, Option<i64>>("buffer_after"), None);
 }
 
 // ── The "any Postgres client" promise ──────────────────────────────────────
