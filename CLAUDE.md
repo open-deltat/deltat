@@ -26,7 +26,7 @@ when it is held is not. State the direction explicitly in the PR.
 | NOTIFY, LISTEN, streams, subscriptions | `docs/AUDIT-2026-08-26.md` one-way door 1, `docs/MCP.md` §7 |
 | the MCP surface, agent-facing tools | `docs/MCP.md` (requirement IDs `MCP-*`) |
 | availability, conflict, capacity, buffers | `docs/REQUIREMENTS.md` AVAIL-*, `src/engine/availability.rs` mod `spec` |
-| federation, multi-node, peer trust | `docs/REQUIREMENTS.md` FED-08 and NOT-05 (both gate on a real second operator) |
+| federation, multi-node, peer trust | `docs/REQUIREMENTS.md` FED-10 (the network as built, in tap) and NOT-02 (none of it goes into the kernel) |
 | payments, deposits, capture | `docs/AUTH-AND-PAYMENTS.md` §PAY |
 | anything with a requirement ID in the issue | that ID in `docs/REQUIREMENTS.md`; the ID is the contract, the issue is a snapshot |
 

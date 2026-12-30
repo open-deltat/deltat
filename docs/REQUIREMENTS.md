@@ -23,10 +23,10 @@ are stale w.r.t. HEAD (see GAP-08). This doc is authoritative where they conflic
 
 - **VIS-00** ✅ **Premise: scheduling is 1-D collision detection.** A booking is a segment on the number line of Unix time; a conflict is two segments overlapping on one line. Every concept (capacity = how many segments stack on a point, buffer = a forced gap, rule = an open/closed region, hold = a segment with a self-destruct timer, availability = the gaps between segments) is an extension of that one primitive. It is **not** literal 2-D: deltat is **N coupled 1-D timelines keyed by an opaque resource id, bound by batch atomicity**: the resource axis is a categorical lock key, not a metric dimension (see V2-DESIGN "is it 2D collisions?"). The atomicity, not a second dimension, is the load-bearing property.
 - **VIS-01** ⏸ One universal booking/scheduling protocol that can replace siloed booking systems.
-- **VIS-02** ⏸ A **confederation** of independent self-hostable servers anyone can join (like email / the web), no central gatekeeper.
-- **VIS-03** ⏸ **AI-native discovery**: any AI agent can search the federation for "bookable X near me, free at T" and book it.
+- **VIS-02** 🟡 A **confederation** of independent self-hostable servers anyone can join (like email / the web), no central gatekeeper. Built in tap (2026-12-30, #111): anyone can host a server, and each search picks the servers it shows. No outside operator has joined yet.
+- **VIS-03** 🟡 **AI-native discovery**: any AI agent can search the federation for "bookable X near me, free at T" and book it. Built in tap (2026-12-30, #111) over MCP; the agent signs in at the search and again at the owner's server, where it books.
 - **VIS-04** ⏸ Every resource publishes its own **identity + location + data** into the federation, searchable.
-- **VIS-05** ⏸ Geographic search across the confederation ("near me").
+- **VIS-05** 🟡 Geographic search across the confederation ("near me"). Built in tap (2026-12-30, #111).
 - **VIS-06** 🟡 Sub-millisecond scheduling/queries is an **in-region RAM-read / amortized-write** property only: a cache/RAM-hit read is ~100 ns and an interval-tree query ≈ `depth × ~100 ns` DRAM miss; **never** a single durable commit (one fsync ≈ 0.14-3.8 ms, HW-06) nor cross-region (speed-of-light ~100-250 ms, SCALE-04). Measured by the stress bench, not gated (TEST-11).
 - **VIS-07** ⏸ Works across **multiple planets** eventually: design-for, build never until a second time-frame physically exists.
 - **VIS-08** 📋 **No-shows are the #1 booking problem to solve**, via payment-backed commitment.
@@ -258,7 +258,7 @@ are stale w.r.t. HEAD (see GAP-08). This doc is authoritative where they conflic
 
 ---
 
-## FED: Federation / discovery / geo (deferred until a real second operator)
+## FED: Federation / discovery / geo (what is built: FED-10)
 
 - **FED-01** ⏸ Topology = **AT-Protocol three-tier**: authoritative home node (single writer) · relay (signed availability *summaries*) · indexer/AppView (search; a stale hint, never a commit point).
 - **FED-02** ✅ (principle) No-double-book is not invariant-confluent → commit-time coordination at the single home is unavoidable. **CP for commit, AP for discovery.**
@@ -267,8 +267,14 @@ are stale w.r.t. HEAD (see GAP-08). This doc is authoritative where they conflic
 - **FED-05** ⏸ Fencing: monotonic ownership epoch + per-resource sequence number + per-op nonce.
 - **FED-06** ⏸ Geo lives in the **indexer edge only**; one scheme (**S2**); cell-covering radius fan-out.
 - **FED-07** ⏸ Cross-node multi-resource atomicity is an **unsolved saga**: documented, not faked. Mitigation: co-locate a booker's calendar with what they book.
-- **FED-08** ❌ Building any federation/relay/indexer/identity/signing code before a real second operator exists.
+- **FED-08** `WITHDRAWN` (2026-12-30, Simon's decision) ~~Building any federation/relay/indexer/identity/signing code before a real second operator exists.~~ The network has to exist before anybody can join it. What is built is FED-10; the rest of this section stays deferred.
 - **FED-09** ✅ (principle/truth) **Availability composition is topology-free; only booking isn't.** Combining N parties is a *commutative + associative* intersection of free-interval lists (the `min_available` sweep, `queries.rs`), so it gives the same answer chained person→person or gathered by one per-request coordinator, over lists from any tenant/server: the in-tenant `compute_multi_availability` and a cross-home edge run the *identical* sweep. The **read is portable data** (no kernel cross-tenant join). The **write isn't**: booking must fan out and commit at each home (FED-02/03). So the coordinator is *per-request*, not a central authority; each home stays the source of truth for its own calendar and bookings.
+- **FED-10** 🟡 **The network as built** (2026-12-30, in tap: #111, #114; the kernel did not change and knows nothing of it, NOT-02). It takes the place of FED-01's relay, FED-04's DIDs and FED-06's S2 cells until something needs them:
+  1. **Published by the owner's server.** `/.well-known/tap.json` carries each listed calendar as its own signed copy (EdDSA) with its free times for 14 days, good for an hour. A copy can be passed on and still be checked.
+  2. **Each search chooses its servers.** It reads them every five minutes and answers from its own copies, so a slow or dead server costs a search nothing. Nobody gets on a list by signing up.
+  3. **The website is the proof of whose place it is.** A place shows only while the front page of its website links to it. A server that says `operatorsOnly` is covered by one link to its own front page. Not caught: a lookalike domain, which is why the domain is written on every result.
+  4. **Booked only at the owner's server** (FED-02). A copy is never a commit point; the price the person agreed to travels along, and a higher one is refused.
+  Open: no outside operator has joined, and nothing has run with a real certificate on a second operator's server.
 
 ---
 
@@ -392,6 +398,6 @@ are stale w.r.t. HEAD (see GAP-08). This doc is authoritative where they conflic
 - **NOT-02** ❌ Business/descriptive/geo/monetary/identity data in the kernel.
 - **NOT-03** ❌ pgwire/SQL as the *long-term* core transport (it is the current-but-transitional transport: PROTO-02; the v2 target is the framed protocol).
 - **NOT-04** ❌ Any interplanetary/relativistic code now (one wire byte of intent only).
-- **NOT-05** ❌ Federation/relays/indexers/geo/signing/identity before a real second operator / near-me customer.
+- **NOT-05** `WITHDRAWN` (2026-12-30, with FED-08) ~~Federation/relays/indexers/geo/signing/identity before a real second operator / near-me customer.~~ None of it goes into the kernel (NOT-02).
 - **NOT-06** ❌ Switching languages for speed; thread-per-core rewrite; speculative scale machinery before the math demands it.
 - **NOT-07** ❌ Treating planning/docs as progress: a requirement is "met" only when running code verifies it.
