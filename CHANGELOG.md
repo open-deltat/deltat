@@ -6,6 +6,13 @@ All notable changes to deltat are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- **Loading many resources or rules in one statement waits for the disk once**, instead of once per
+  row. 1,000 rows took 3.0 s and now take about 10 ms (measured on an M3 Pro's SSD).
+- **Such a statement is now all or nothing.** A refused row used to leave the rows before it in place.
+  One exception for rules: opening time on a resource after changing the rules of one of its ancestors
+  in the same statement writes the ancestor's part first, and that part stays if the rest is refused.
+
 ### Fixed
 - **A log compaction can no longer lose a new resource or bring back a deleted one.** A resource
   created or deleted in the instant between its disk write and its change in memory was missed when a

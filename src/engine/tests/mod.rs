@@ -4,6 +4,7 @@ pub(crate) mod helpers;
 
 mod admission;
 mod basics;
+mod batch;
 mod capacity_buffer;
 mod conflicts;
 mod counter_offer;

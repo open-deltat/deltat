@@ -88,6 +88,17 @@ pub(super) enum WalCommand {
     },
 }
 
+impl WalCommand {
+    /// One record joins the shared group commit; several flush together as `AppendAtomic`, whose
+    /// doc says when that is safe.
+    fn append(events: Vec<Event>, announce: Vec<Announcement>, response: oneshot::Sender<io::Result<()>>) -> Self {
+        match <[Event; 1]>::try_from(events) {
+            Ok([event]) => WalCommand::Append { event, announce, response },
+            Err(events) => WalCommand::AppendAtomic { events, announce, response },
+        }
+    }
+}
+
 /// Faults a test can inject into the writer: a delay before each flush, and one failed flush.
 #[cfg(test)]
 #[derive(Default)]
@@ -537,9 +548,12 @@ impl Engine {
 
     /// Write one event and wait until it is durable. The caller applies and announces it after.
     async fn wal_append(&self, event: &Event) -> Result<(), EngineError> {
-        let outcome = self
-            .queue(|response| WalCommand::Append { event: event.clone(), announce: Vec::new(), response })
-            .await?;
+        self.wal_append_all(vec![event.clone()]).await
+    }
+
+    /// `wal_append` for several events under one flush.
+    async fn wal_append_all(&self, events: Vec<Event>) -> Result<(), EngineError> {
+        let outcome = self.queue(|response| WalCommand::append(events, Vec::new(), response)).await?;
         Self::durable(outcome).await
     }
 
