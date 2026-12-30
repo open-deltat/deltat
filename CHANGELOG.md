@@ -6,6 +6,15 @@ All notable changes to deltat are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-30
+
+The WAL format is unchanged (still 2): 0.5.0 can read what this release writes, so rolling back needs
+no restore. It brings the bugs below back.
+
+What a caller is most likely to notice: committing an expired hold is always refused, with 42704 where it
+was 40001 if somebody else had taken the time; an INSERT of several resources or rules is all or
+nothing; and INSERT replies say `INSERT 0 <rows>`.
+
 ### Added
 - **Look up one hold or booking by its id**: `SELECT * FROM holds WHERE id = '…'` and the same for
   `bookings` return one row or none. A client whose commit was refused the second time it sent it can
