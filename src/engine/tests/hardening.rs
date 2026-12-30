@@ -305,8 +305,7 @@ fn merge_recorded_drops_snapshotted_additions_and_keeps_the_rest() {
         span: Span::new(H, 2 * H),
         expires_at: 3 * H,
     };
-    // A removal whose interval is already gone from the snapshot replays as a no-op, so it is
-    // kept unconditionally rather than matched against the snapshot.
+    // The snapshot was taken after this release, so there is nothing left to take back.
     let stale_release = Event::HoldReleased { id: Ulid::new(), resource_id: rid };
 
     let snapshot = vec![create.clone(), snapshotted_booking.clone()];
@@ -314,11 +313,11 @@ fn merge_recorded_drops_snapshotted_additions_and_keeps_the_rest() {
         create.clone(),             // duplicate: replaying it would reset the resource
         snapshotted_booking.clone(), // duplicate: replaying it would double-count capacity
         new_hold.clone(),
-        stale_release.clone(),
+        stale_release,
     ];
 
     let merged = merge_recorded(snapshot, recorded);
-    assert_eq!(merged, vec![create, snapshotted_booking, new_hold, stale_release]);
+    assert_eq!(merged, vec![create, snapshotted_booking, new_hold]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
