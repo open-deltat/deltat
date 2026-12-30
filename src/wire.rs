@@ -2124,7 +2124,7 @@ mod tests {
 
         let mut sent = Vec::new();
         for (sql, _) in &cases {
-            let mut responses = handler.run_statement(&engine, "test", sql).await.unwrap();
+            let mut responses = handler.run_statement(&engine, "test", sql, &Format::UnifiedText).await.unwrap();
             match responses.pop() {
                 Some(Response::Execution(tag)) => sent.push((sql.clone(), CommandComplete::from(tag).tag)),
                 other => panic!("expected Execution for {sql}, got {other:?}"),
