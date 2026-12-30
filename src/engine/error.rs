@@ -133,13 +133,6 @@ impl EngineError {
         )
     }
 
-    /// Whether the refused span itself could still be won with a new statement. Closed time never
-    /// opens by asking again. An expired hold's span may be free this very moment, though only for
-    /// a new hold, which is why this is not `is_retryable`.
-    pub fn span_can_still_be_won(&self) -> bool {
-        self.is_retryable() || matches!(self, EngineError::HoldExpired(_))
-    }
-
     /// True when the caller may retry the same statement and reasonably expect a different
     /// outcome once the competing allocation clears.
     pub fn is_retryable(&self) -> bool {

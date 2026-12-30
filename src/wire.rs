@@ -1307,8 +1307,8 @@ struct RefusalDetail<'a> {
     deltat: u8,
     kind: &'a str,
     sqlstate: &'a str,
-    /// Whether retrying the SAME span could succeed. False for a schedule refusal, which carries
-    /// alternatives precisely because the original span will never work.
+    /// Whether retrying the SAME span could succeed. False when the calendar is closed then, which
+    /// carries alternatives precisely because the original span will never work.
     retry_same_span: bool,
     /// Always false, and stated rather than implied. A reader that skipped straight to
     /// `alternatives` must not be able to conclude something was set aside for them.
@@ -1358,7 +1358,7 @@ fn engine_err(
             deltat: 1,
             kind: e.kind(),
             sqlstate: e.sqlstate(),
-            retry_same_span: e.span_can_still_be_won(),
+            retry_same_span: offer.open,
             reserved: false,
             as_of: offer.as_of,
             resource_id: resource_id.map(|r| r.to_string()),
@@ -2301,6 +2301,7 @@ mod tests {
             as_of: 500,
             alternatives: vec![Span::new(3_000, 4_000), Span::new(5_000, 6_000)],
             unscheduled: false,
+            open: true,
         };
         let rid = Ulid::new();
         let err = engine_err(
@@ -2336,6 +2337,7 @@ mod tests {
             as_of: 500,
             alternatives: vec![Span::new(9_000, 10_000)],
             unscheduled: false,
+            open: false,
         };
         let err = engine_err(
             crate::engine::EngineError::ClosedBySchedule {
@@ -2366,6 +2368,7 @@ mod tests {
             as_of: 500,
             alternatives: vec![],
             unscheduled: true,
+            open: true,
         };
         let err = engine_err(
             crate::engine::EngineError::Conflict(Ulid::nil()),

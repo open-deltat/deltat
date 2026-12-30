@@ -11,8 +11,12 @@ All notable changes to deltat are documented here. The format follows
   reaper sweeping it, a commit still went through if nobody had taken the span, so the same call
   succeeded or failed depending on the sweep. It is now refused with SQLSTATE 42704 and the message
   `hold expired: <id>`. This never double-booked. When someone had taken the span the refusal used to
-  be 40001; it is 42704 now too. A single hold's refusal still carries alternatives in DETAIL, and
-  lists the same span first if it is still free: place a new hold on it.
+  be 40001; it is 42704 now too. On a resource with its own opening hours and no parent, a single
+  hold's refusal still carries alternatives in DETAIL, the same span among them if it is free:
+  place a new hold on it.
+- **`retry_same_span` in DETAIL is false whenever the calendar is closed for the refused span.** It
+  used to be read from the kind of refusal, so a commit refused after the owner had closed the time
+  said that asking again could work.
 
 ### Security
 - **Dependencies updated past known advisories** (`cargo update`, no `Cargo.toml` change). The
