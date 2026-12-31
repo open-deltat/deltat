@@ -1,8 +1,8 @@
 //! The write path: create, delete, add and remove rules, place holds, and book.
 //!
-//! Every mutation validates against limits and parent coverage, persists to the WAL, and only
-//! then applies to memory, so an fsync failure cannot leave a durable-versus-visible split.
-//! Batch bookings and hold commits run under one lock so they are all-or-nothing.
+//! Every mutation validates against limits and parent coverage and is answered once the WAL has it.
+//! What can free time reaches memory after the disk; holds, bookings and commits before it, see
+//! `persist_early`. Batch bookings and hold commits run under one lock so they are all-or-nothing.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -225,21 +225,18 @@ impl Engine {
         }
     }
 
-    /// Give every id these single-resource events introduce to its resource, or none of them if one is
-    /// taken. Two resources have two locks, so only taking the id in one step keeps two writes that
-    /// carry the same one apart.
+    /// Give every id these events introduce to its resource, or none of them if one is taken.
     ///
-    /// Call it after the last check and right before the append: from there only a failed log can stop
-    /// the write, and that stops the tenant, so an id is never left claimed for nothing.
+    /// Only `queue` calls it, right before the append and under its lock. The lock keeps two writes
+    /// with one id apart, which the locks of their two resources cannot. And from there only a failed
+    /// log can stop the write, which stops the tenant, so an id is never left claimed for nothing.
     pub(super) fn claim_new_ids(&self, events: &[Event]) -> Result<(), EngineError> {
-        let new: Vec<(Ulid, Ulid)> = events.iter().filter_map(introduced_id).collect();
-        let Some(taken) = new.iter().position(|(id, resource_id)| !self.store.claim_entity(*id, *resource_id)) else {
-            return Ok(());
-        };
-        for (id, _) in &new[..taken] {
-            self.store.unmap_entity(id);
+        let new: Vec<(Ulid, Ulid)> = events.iter().flat_map(introduced_ids).collect();
+        new.iter().try_for_each(|(id, _)| self.reject_reused_id(*id))?;
+        for (id, resource_id) in new {
+            self.store.map_entity(id, resource_id);
         }
-        Err(EngineError::AlreadyExists(new[taken].0))
+        Ok(())
     }
 
     pub async fn add_rule(
@@ -341,7 +338,6 @@ impl Engine {
             .into_iter()
             .map(|(id, resource_id, span, blocking)| Event::RuleAdded { id, resource_id, span, blocking })
             .collect();
-        self.claim_new_ids(&events)?;
         self.wal_append_all(events.clone()).await?;
         for event in &events {
             if let Some(resource_id) = super::event_resource_id(event)
@@ -715,7 +711,8 @@ impl Engine {
     /// The record is queued and the change applied while every lock is held; then the locks are
     /// released and only this caller waits for the flush. A reader may see the change a moment
     /// before it is durable, which can only show less availability than the truth, never more
-    /// (src/engine/CLAUDE.md, failure direction). Queuing before applying keeps compaction honest:
+    /// (src/engine/CLAUDE.md, failure direction). A refusal or a lookup by id that rests on it waits
+    /// with `settled` (INV-12). Queuing before applying keeps compaction honest:
     /// a snapshot that sees the change was taken after its record was queued, so the record is
     /// flushed or refused before that snapshot is written. A failed flush stops the tenant, so the
     /// not-yet-durable change is never built on. Subscribers hear of it once durable, from the
@@ -727,10 +724,7 @@ impl Engine {
         announce: Vec<Announcement>,
     ) -> Result<(), EngineError> {
         let changes: Vec<Event> = records.iter().flat_map(Event::per_resource).collect();
-        self.claim_new_ids(&changes)?;
-        let outcome = self
-            .queue(|response| WalCommand::append(records, announce, response))
-            .await?;
+        let outcome = self.queue(records, announce).await?;
         for (resource_id, guard) in locked.iter_mut() {
             for change in changes.iter().filter(|c| super::event_resource_id(c) == Some(*resource_id)) {
                 self.store.apply_event(guard, change);
@@ -993,10 +987,7 @@ impl Engine {
                 }
             };
             for event in guard.intervals.iter().filter_map(removal) {
-                let record = self
-                    .queue(|response| WalCommand::Append { event, announce: Vec::new(), response })
-                    .await?;
-                last_record = Some(record);
+                last_record = Some(self.queue(vec![event], Vec::new()).await?);
             }
             // In one pass: applying the events one by one would move the rest of the list each time.
             guard.intervals.retain(|interval| {
@@ -1106,13 +1097,14 @@ impl Engine {
     }
 }
 
-/// The id a single-resource event gives to something new, and the resource it is on.
-fn introduced_id(event: &Event) -> Option<(Ulid, Ulid)> {
+/// The ids an event gives to something new, each with the resource it is on.
+fn introduced_ids(event: &Event) -> Vec<(Ulid, Ulid)> {
     match event {
         Event::RuleAdded { id, resource_id, .. }
         | Event::HoldPlaced { id, resource_id, .. }
-        | Event::BookingConfirmed { id, resource_id, .. } => Some((*id, *resource_id)),
-        _ => None,
+        | Event::BookingConfirmed { id, resource_id, .. } => vec![(*id, *resource_id)],
+        Event::HoldsCommitted { commits } => commits.iter().map(|c| (c.booking_id, c.resource_id)).collect(),
+        _ => Vec::new(),
     }
 }
 

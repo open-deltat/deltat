@@ -16,6 +16,9 @@ When a change has a failure mode, choose the direction that shows **less** avail
 briefly seeing an allocation that a later crash loses is acceptable. A reader seeing a slot as free
 when it is held is not. State the direction explicitly in the PR.
 
+That covers lists and free time. A refusal because an id is gone or taken, and a lookup of one hold or
+booking by its id, must be true after a crash too (INV-12).
+
 ## Read this before touching that
 
 | If the change touches | Read first |
@@ -26,7 +29,7 @@ when it is held is not. State the direction explicitly in the PR.
 | NOTIFY, LISTEN, streams, subscriptions | `docs/AUDIT-2026-08-26.md` one-way door 1, `docs/MCP.md` §7 |
 | the MCP surface, agent-facing tools | `docs/MCP.md` (requirement IDs `MCP-*`) |
 | availability, conflict, capacity, buffers | `docs/REQUIREMENTS.md` AVAIL-*, `src/engine/availability.rs` mod `spec` |
-| federation, multi-node, peer trust | `docs/REQUIREMENTS.md` FED-08 and NOT-05 (both gate on a real second operator) |
+| federation, multi-node, peer trust | `docs/REQUIREMENTS.md` FED-10 (the network as built, in tap) and NOT-02 (none of it goes into the kernel) |
 | payments, deposits, capture | `docs/AUTH-AND-PAYMENTS.md` §PAY |
 | anything with a requirement ID in the issue | that ID in `docs/REQUIREMENTS.md`; the ID is the contract, the issue is a snapshot |
 

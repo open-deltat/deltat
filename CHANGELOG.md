@@ -42,6 +42,12 @@ nothing; and INSERT replies say `INSERT 0 <rows>`.
   that falls more than 256 changes behind gets the usual `Lagged` notification and should read again.
 
 ### Fixed
+- **A refusal or a lookup by id no longer rests on a write that a crash can still undo.** While a
+  commit was on its way to disk, repeating it was refused as already done. If the server died or the
+  disk was full at that moment, the booking was gone. Refusals with 42704 or 23505, and reading one
+  hold or booking by its id, now wait for the writes under way in that tenant, and fail with 58030 if
+  those fail. Lists and availability answer at once, as before: a list may for a few milliseconds show
+  a booking that a crash still takes back.
 - **A write that waits while its resource is deleted is now refused.** A booking, hold, rule or update
   sent at the same moment as the delete could be answered OK and then be nowhere, and its id could not
   be used again. It now gets the usual not-found error.
