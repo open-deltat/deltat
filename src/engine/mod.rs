@@ -25,10 +25,11 @@ pub use store::InMemoryStore;
 use std::collections::hash_map::{Entry, HashMap};
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, PoisonError};
 
-use tokio::sync::{mpsc, oneshot, OwnedRwLockWriteGuard, RwLock};
+use tokio::sync::{mpsc, oneshot, watch, OwnedRwLockWriteGuard, RwLock};
 use ulid::Ulid;
 
 use crate::clock::{Clock, SystemClock};
@@ -97,6 +98,14 @@ pub(crate) struct WalFaults {
     pub(crate) fail_next_flush: std::sync::atomic::AtomicBool,
 }
 
+/// How far the log has got, counted in append commands since the engine started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogState {
+    Flushed(u64),
+    /// A flush failed, so what memory holds past the last good flush is on no disk (see `Writer`).
+    Stopped,
+}
+
 /// The background task that owns the WAL. It batches appends for group commit, flushes each batch
 /// under one fsync, then announces and acknowledges it, in log order.
 ///
@@ -111,7 +120,7 @@ struct Writer {
     /// Events acked between CompactBegin and Compact; None outside a compaction window.
     recording: Option<Vec<Event>>,
     notify: Arc<NotifyHub>,
-    failed: Arc<AtomicBool>,
+    state: watch::Sender<LogState>,
     #[cfg(test)]
     faults: Arc<WalFaults>,
 }
@@ -147,6 +156,7 @@ impl Writer {
         let events: Vec<&Event> = batch.iter().flat_map(|append| &append.events).collect();
         let result = self.write(&events).await;
         if result.is_ok() {
+            self.advance(batch.len() as u64);
             self.record(events.into_iter().cloned());
             for append in &batch {
                 self.announce(&append.announce);
@@ -175,7 +185,7 @@ impl Writer {
 
     /// Write and fsync `events` as one flush, or refuse if the tenant has stopped.
     async fn write(&mut self, events: &[&Event]) -> io::Result<()> {
-        if self.failed.load(Ordering::Acquire) {
+        if self.is_stopped() {
             return Err(stopped());
         }
         #[cfg(test)]
@@ -225,8 +235,22 @@ impl Writer {
     /// after it could take away what the rebuilt tenant has written.
     fn stop(&mut self) {
         recover_wal(&mut self.wal);
-        self.failed.store(true, Ordering::Release);
+        self.state.send_replace(LogState::Stopped);
         tracing::error!("WAL flush failed; the tenant refuses writes until it is rebuilt from its log");
+    }
+
+    fn is_stopped(&self) -> bool {
+        *self.state.borrow() == LogState::Stopped
+    }
+
+    /// Let go the answers that wait for these commands (`Engine::settled`). Comes before anyone is told
+    /// of them, so whoever acts on being told does not wait.
+    fn advance(&self, commands: u64) {
+        self.state.send_modify(|state| {
+            if let LogState::Flushed(position) = state {
+                *position += commands;
+            }
+        });
     }
 
     /// Only acked events are recorded: a failed flush was reported lost to its callers, so
@@ -247,7 +271,7 @@ impl Writer {
 
     fn compact(&mut self, events: Vec<Event>) -> io::Result<()> {
         let recorded = self.recording.take().unwrap_or_default();
-        if self.failed.load(Ordering::Acquire) {
+        if self.is_stopped() {
             return Err(stopped());
         }
         let events = merge_recorded(events, recorded);
@@ -416,9 +440,12 @@ pub struct Engine {
     /// resource guard while acquiring it, so it cannot deadlock with the per-resource locks. DDL is
     /// rare; serializing it through the fsync is cheap.
     pub(super) topology_lock: tokio::sync::Mutex<()>,
-    /// Set by the WAL writer when a flush fails; the tenant then refuses writes until the tenant
+    /// How many append commands were ever queued. A record's ids are claimed and the record queued
+    /// under this lock, so whoever has seen either finds the record counted.
+    queued: Mutex<u64>,
+    /// Written by the WAL writer. Once it says `Stopped`, the tenant refuses writes until the tenant
     /// manager rebuilds it from its log (see `Writer`).
-    failed: Arc<AtomicBool>,
+    log: watch::Receiver<LogState>,
     #[cfg(test)]
     pub(crate) wal_faults: Arc<WalFaults>,
 }
@@ -438,14 +465,14 @@ impl Engine {
         let events = Wal::replay(&wal_path)?;
         let wal = Wal::open(&wal_path)?;
         let (wal_tx, wal_rx) = mpsc::channel(4096);
-        let failed = Arc::new(AtomicBool::new(false));
+        let (state, log) = watch::channel(LogState::Flushed(0));
         #[cfg(test)]
         let wal_faults = Arc::new(WalFaults::default());
         let writer = Writer {
             wal,
             recording: None,
             notify: notify.clone(),
-            failed: failed.clone(),
+            state,
             #[cfg(test)]
             faults: wal_faults.clone(),
         };
@@ -462,7 +489,8 @@ impl Engine {
             max_hold_ttl_ms: crate::limits::DEFAULT_MAX_HOLD_TTL_MS,
             compact_lock: tokio::sync::Mutex::new(()),
             topology_lock: tokio::sync::Mutex::new(()),
-            failed,
+            queued: Mutex::new(0),
+            log,
             #[cfg(test)]
             wal_faults,
         };
@@ -538,26 +566,48 @@ impl Engine {
         self
     }
 
-    /// Whether a failed WAL flush stopped this tenant. The tenant manager rebuilds it from its log.
+    /// Whether this tenant can no longer write: a WAL flush failed, or the writer is gone. The tenant
+    /// manager rebuilds it from its log.
     pub fn is_failed(&self) -> bool {
-        self.failed.load(Ordering::Acquire)
+        *self.log.borrow() == LogState::Stopped || self.wal_tx.is_closed()
     }
 
-    /// Hand a command to the WAL writer and return where its outcome will arrive. Refused once the
-    /// tenant has stopped, so nothing is queued, or applied early, on top of a failed flush.
+    /// Claim the ids these records introduce, hand the records to the WAL writer, and return where
+    /// their outcome will arrive. Refused once the tenant has stopped, so nothing is queued, or applied
+    /// early, on top of a failed flush.
     pub(super) async fn queue(
         &self,
-        command: impl FnOnce(oneshot::Sender<io::Result<()>>) -> WalCommand,
+        records: Vec<Event>,
+        announce: Vec<Announcement>,
     ) -> Result<oneshot::Receiver<io::Result<()>>, EngineError> {
+        // Room in the channel first: nothing may wait between counting a record and sending it.
+        let room = self.wal_tx.reserve().await.map_err(|_| EngineError::WalError("WAL writer shut down".into()))?;
+        let (response, outcome) = oneshot::channel();
+        let mut queued = self.queued.lock().unwrap_or_else(PoisonError::into_inner);
         if self.is_failed() {
             return Err(EngineError::WalError(stopped().to_string()));
         }
-        let (tx, rx) = oneshot::channel();
-        self.wal_tx.send(command(tx)).await.map_err(|_| {
-            self.failed.store(true, Ordering::Release);
-            EngineError::WalError("WAL writer shut down".into())
-        })?;
-        Ok(rx)
+        self.claim_new_ids(&records)?;
+        *queued += 1;
+        room.send(WalCommand::Append(Append { events: records, announce, response }));
+        Ok(outcome)
+    }
+
+    /// Wait until everything this caller can have seen in memory is on disk, or fail if it never will
+    /// be. Costs nothing measurable while no write is under way.
+    ///
+    /// Call it after reading and with no lock held: a lock would make readers wait for the disk (#25).
+    pub async fn settled(&self) -> Result<(), EngineError> {
+        let seen = *self.queued.lock().unwrap_or_else(PoisonError::into_inner);
+        let reached = |state: &LogState| match state {
+            LogState::Flushed(position) => *position >= seen,
+            LogState::Stopped => true,
+        };
+        match self.log.clone().wait_for(reached).await.map(|state| *state) {
+            Ok(LogState::Flushed(_)) => Ok(()),
+            Ok(LogState::Stopped) => Err(EngineError::WalError(stopped().to_string())),
+            Err(_) => Err(EngineError::WalError("WAL writer shut down".into())),
+        }
     }
 
     /// Wait for a queued command to be durable.
@@ -575,9 +625,7 @@ impl Engine {
 
     /// `wal_append` for several events under one flush.
     async fn wal_append_all(&self, events: Vec<Event>) -> Result<(), EngineError> {
-        let outcome = self
-            .queue(|response| WalCommand::Append(Append { events, announce: Vec::new(), response }))
-            .await?;
+        let outcome = self.queue(events, Vec::new()).await?;
         Self::durable(outcome).await
     }
 

@@ -203,7 +203,22 @@ impl DeltaTHandler {
         start: std::time::Instant,
     ) -> PgWireResult<Vec<Response>> {
         let label = crate::observability::command_label(&cmd);
+        let looks_up_one = matches!(cmd, Command::SelectBooking { .. } | Command::SelectHold { .. });
         let result = self.execute_command_inner(engine, cmd, format).await;
+        // Holds, bookings and commits reach memory before the disk (#25). Whoever is refused because an
+        // id is gone or taken, or looks one up, may take the answer as proof, so it waits until a crash
+        // can no longer take it back (INV-12). Lists do not wait: it would cost every read beside a
+        // write a flush. Here and not in the engine, because every answer passes here with no lock held.
+        let tells_what_exists = match &result {
+            Ok(_) => looks_up_one,
+            Err(WireError::Engine { cause, .. }) => cause.tells_what_exists(),
+            Err(WireError::Pg(_)) => false,
+        };
+        let result = if tells_what_exists {
+            engine.settled().await.map_err(WireError::from).and(result)
+        } else {
+            result
+        };
         let elapsed = start.elapsed();
         // "kind" separates the expected steady state (conflicts) from real failures. Values stay
         // bounded: the EngineError kinds plus "none" (success) and "other" (non-engine errors).
@@ -2228,6 +2243,159 @@ mod tests {
         let bookings = engine.get_bookings(rid, &[]).await.unwrap();
         assert_eq!(bookings.len(), 1);
         assert_eq!(bookings[0].id, bid);
+    }
+
+    // ── answers and the disk (INV-12) ────────────────────────────
+
+    /// A commit that memory shows and the disk does not have yet: the moment in which a second caller
+    /// may ask about it.
+    struct CommitUnderWay {
+        handler: DeltaTHandler,
+        engine: Arc<Engine>,
+        wal: PathBuf,
+        room: Ulid,
+        other_room: Ulid,
+        hold: Ulid,
+        booking: Ulid,
+        committing: JoinHandle<Result<(), crate::engine::EngineError>>,
+    }
+
+    impl CommitUnderWay {
+        async fn start(flush_fails: bool) -> Self {
+            use std::sync::atomic::Ordering::Relaxed;
+            let handler = setup_handler_with_subs().0;
+            let wal = test_wal_path(&format!("under_way_{}.wal", Ulid::new()));
+            let engine = Arc::new(Engine::new(wal.clone(), Arc::new(NotifyHub::new())).unwrap());
+            let [room, other_room, hold, booking] = std::array::from_fn(|_| Ulid::new());
+            for id in [room, other_room] {
+                engine.create_resource(id, None, None, 1, None).await.unwrap();
+                engine.add_rule(Ulid::new(), id, Span::new(0, 10_000), false).await.unwrap();
+            }
+            engine.place_hold(hold, room, Span::new(1000, 2000), crate::clock::now_ms() + 60_000).await.unwrap();
+
+            engine.wal_faults.delay_ms.store(300, Relaxed);
+            engine.wal_faults.fail_next_flush.store(flush_fails, Relaxed);
+            let committing = {
+                let engine = engine.clone();
+                tokio::spawn(async move { engine.commit_hold(hold, booking, None).await })
+            };
+            while engine.get_booking(booking).await.is_none() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            Self { handler, engine, wal, room, other_room, hold, booking, committing }
+        }
+
+        /// `HOLD`, `BOOKING`, `ROOM`, `OTHER` and `NEW` stand for ids. Returns the SQLSTATE, or "ok".
+        async fn ask(&self, sql: &str) -> String {
+            let ids = [
+                ("HOLD", self.hold),
+                ("BOOKING", self.booking),
+                ("ROOM", self.room),
+                ("OTHER", self.other_room),
+                ("NEW", Ulid::new()),
+            ];
+            let sql = ids.iter().fold(sql.to_string(), |sql, (name, id)| sql.replace(name, &format!("'{id}'")));
+            match self.handler.run_statement(&self.engine, "test", &sql, &Format::UnifiedText).await {
+                Ok(_) => "ok".into(),
+                Err(PgWireError::UserError(refusal)) => refusal.code.clone(),
+                Err(other) => panic!("{sql}: {other}"),
+            }
+        }
+
+        fn commit_is_on_disk(&self) -> bool {
+            let log = crate::wal::Wal::replay(&self.wal).unwrap();
+            log.iter().any(|event| matches!(event, Event::HoldsCommitted { .. }))
+        }
+    }
+
+    /// What a second caller can ask and take the answer as proof that the commit went through.
+    const ASKED_ABOUT_THE_COMMIT: [(&str, &str); 10] = [
+        ("UPDATE holds SET booking_id = BOOKING WHERE id = HOLD", "42704"),
+        ("INSERT INTO bookings (id, hold_id) VALUES (BOOKING, HOLD)", "42704"),
+        ("DELETE FROM holds WHERE id = HOLD", "42704"),
+        (r#"INSERT INTO bookings (id, resource_id, start, "end") VALUES (BOOKING, ROOM, 1000, 2000)"#, "23505"),
+        (r#"INSERT INTO bookings (id, resource_id, start, "end") VALUES (BOOKING, ROOM, 1000, 2000), (NEW, OTHER, 1000, 2000)"#, "23505"),
+        (r#"INSERT INTO holds (id, resource_id, start, "end", expires_at) VALUES (BOOKING, OTHER, 1000, 2000, 9000)"#, "23505"),
+        (r#"INSERT INTO rules (id, resource_id, start, "end", blocking) VALUES (BOOKING, OTHER, 1000, 2000, true)"#, "23505"),
+        ("SELECT * FROM bookings WHERE id = BOOKING", "ok"),
+        ("SELECT * FROM holds WHERE id = HOLD", "ok"),
+        // Built on the commit: it takes the time beside it.
+        (r#"INSERT INTO bookings (id, resource_id, start, "end") VALUES (NEW, ROOM, 2000, 3000)"#, "ok"),
+    ];
+
+    #[tokio::test]
+    async fn no_refusal_or_lookup_by_id_is_answered_before_the_disk_has_it() {
+        let asked = ASKED_ABOUT_THE_COMMIT.map(|(sql, expected)| async move {
+            let commit = CommitUnderWay::start(false).await;
+            let answer = commit.ask(sql).await;
+            assert!(commit.commit_is_on_disk(), "a crash could still take back what this answered: {sql}");
+            assert_eq!(answer, expected, "{sql}");
+            commit.committing.await.unwrap().unwrap();
+        });
+        futures::future::join_all(asked).await;
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_rests_on_a_failed_write_fails_too() {
+        let asked = ASKED_ABOUT_THE_COMMIT.map(|(sql, _)| async move {
+            let commit = CommitUnderWay::start(true).await;
+            assert_eq!(commit.ask(sql).await, "58030", "{sql}");
+            assert!(!commit.commit_is_on_disk());
+            assert!(commit.committing.await.unwrap().is_err());
+        });
+        futures::future::join_all(asked).await;
+    }
+
+    /// A full disk, the likeliest way for a flush to fail: whoever asks while the write is under way or
+    /// after the stop gets an error, and the log the tenant is rebuilt from has the hold, not the booking.
+    #[tokio::test]
+    async fn on_a_full_disk_nobody_is_told_of_the_booking_and_the_hold_is_still_there() {
+        const BOOKED: &str = "SELECT * FROM bookings WHERE id = BOOKING";
+        let mut commit = CommitUnderWay::start(true).await;
+        assert_eq!(commit.ask(BOOKED).await, "58030", "asked while the write was under way");
+        assert!(commit.engine.is_failed(), "the tenant goes on after a failed flush");
+        assert_eq!(commit.ask(BOOKED).await, "58030", "asked after the stop");
+
+        commit.engine = Arc::new(Engine::new(commit.wal.clone(), Arc::new(NotifyHub::new())).unwrap());
+        assert!(commit.engine.get_booking(commit.booking).await.is_none());
+        assert_eq!(commit.ask("UPDATE holds SET booking_id = BOOKING WHERE id = HOLD").await, "ok");
+        assert!(commit.commit_is_on_disk());
+    }
+
+    /// How a client settles a commit whose answer it never got (tap's `commit-outcome.ts`): give the hold
+    /// back, then read the list. The list does not wait, but the refusal before it did.
+    #[tokio::test]
+    async fn a_list_read_after_the_hold_was_refused_as_gone_survives_a_crash() {
+        let commit = CommitUnderWay::start(false).await;
+        assert_eq!(commit.ask("DELETE FROM holds WHERE id = HOLD").await, "42704");
+        let listed = commit.engine.get_bookings(commit.room, &[]).await.unwrap();
+        assert!(listed.iter().any(|b| b.id == commit.booking));
+
+        let left_by_the_crash = commit.wal.with_extension("crash");
+        std::fs::copy(&commit.wal, &left_by_the_crash).unwrap();
+        let restarted = Engine::new(left_by_the_crash, Arc::new(NotifyHub::new())).unwrap();
+        assert!(restarted.get_booking(commit.booking).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn lists_and_free_time_do_not_wait_for_the_disk() {
+        let asked = [
+            ("SELECT * FROM bookings WHERE resource_id = ROOM", "ok"),
+            ("SELECT * FROM bookings WHERE resource_id IN (ROOM, OTHER)", "ok"),
+            ("SELECT * FROM holds WHERE resource_id = ROOM", "ok"),
+            ("SELECT * FROM holds WHERE resource_id IN (ROOM, OTHER)", "ok"),
+            (r#"SELECT * FROM availability WHERE resource_id = ROOM AND start >= 0 AND "end" <= 9000"#, "ok"),
+            (r#"INSERT INTO bookings (id, resource_id, start, "end") VALUES (NEW, ROOM, 1500, 2500)"#, "40001"),
+            ("SELECT * FROM rules WHERE resource_id = ROOM", "ok"),
+            ("SELECT * FROM resources", "ok"),
+        ]
+        .map(|(sql, expected)| async move {
+            let commit = CommitUnderWay::start(false).await;
+            assert_eq!(commit.ask(sql).await, expected, "{sql}");
+            assert!(!commit.committing.is_finished(), "waited for the disk: {sql}");
+            commit.committing.await.unwrap().unwrap();
+        });
+        futures::future::join_all(asked).await;
     }
 
     // ── metrics recording ────────────────────────────────────────

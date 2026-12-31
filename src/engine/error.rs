@@ -118,6 +118,12 @@ impl EngineError {
         }
     }
 
+    /// Whether this refusal tells what is there and what is not, which a caller may take as proof that
+    /// an earlier write went through. The others show at most less free time than a crash would leave.
+    pub fn tells_what_exists(&self) -> bool {
+        matches!(self, EngineError::NotFound(_) | EngineError::AlreadyExists(_) | EngineError::HoldExpired(_))
+    }
+
     /// Whether this refusal means "not this span", the case where alternatives help.
     ///
     /// Deliberately independent of `is_retryable`. `ClosedBySchedule` must never be retried as a

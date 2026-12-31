@@ -202,7 +202,7 @@ fn wal_errors_counted_on_poisoned_append_and_flush() {
             wal,
             recording: None,
             notify: Arc::new(NotifyHub::new()),
-            failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            state: tokio::sync::watch::Sender::new(LogState::Flushed(0)),
             faults: Arc::default(),
         };
         block_on(async {

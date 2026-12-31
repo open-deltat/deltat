@@ -76,6 +76,30 @@ async fn reads_are_answered_on_the_only_worker_while_the_disk_hangs() {
     placing.await.unwrap().unwrap();
 }
 
+/// Proof that each kind of append is counted once on both sides: one too few flushed, and `settled`
+/// would wait for ever.
+#[tokio::test]
+async fn nothing_waits_once_every_write_is_answered() {
+    use futures::FutureExt;
+    let (engine, rid) = engine_with_resource(&test_wal_path("rp_settled.wal")).await;
+    let settled_at_once = |after: &str| {
+        let settled = engine.settled().now_or_never();
+        assert!(matches!(settled, Some(Ok(()))), "after {after}: {settled:?}");
+    };
+    settled_at_once("a resource and a rule");
+
+    let expires_at = now_ms() + H;
+    let [one, two] = [Span::new(1000, 2000), Span::new(3000, 4000)].map(|span| (Ulid::new(), rid, span, expires_at));
+    engine.batch_place_holds(vec![one, two]).await.unwrap();
+    settled_at_once("a batch under one flush");
+    engine.commit_holds(vec![(one.0, Ulid::new(), None), (two.0, Ulid::new(), None)]).await.unwrap();
+    settled_at_once("a commit");
+    assert_eq!(engine.gc_past_intervals(now_ms(), 0).await.unwrap(), 2);
+    settled_at_once("garbage collection");
+    engine.compact_wal().await.unwrap();
+    settled_at_once("a compaction");
+}
+
 #[tokio::test]
 async fn a_subscriber_hears_of_a_hold_only_once_it_is_on_disk() {
     let (engine, rid) = engine_with_resource(&test_wal_path("rp_hold_notice.wal")).await;
