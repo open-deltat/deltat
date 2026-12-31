@@ -204,6 +204,9 @@ impl Writer {
         if result.is_err() {
             self.stop();
         }
+        // Back onto a worker thread, which `wait_for_disk` gave away. From outside one, the caller's
+        // answer would queue behind every watcher woken before it: 3 ms with 1,000 of them.
+        tokio::task::yield_now().await;
         result
     }
 

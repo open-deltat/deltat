@@ -9,9 +9,9 @@ All notable changes to deltat are documented here. The format follows
 ### Changed
 - **People booking several seats at once no longer queue for the disk one after the other.** Multi-row
   statements now share a flush with whatever else is waiting, as single rows always did. With 16 callers
-  holding three seats each, one took 96 ms and now takes 13 ms (medians, M3 Pro).
+  holding three seats each, one took 98 ms and now takes 12 ms (medians, M3 Pro).
 - **On a server with one core, reads no longer wait for the disk.** Each write held the only worker thread
-  until its flush was done. With four callers writing, a read took 11 ms and now takes 0.14 ms (medians,
+  until its flush was done. With four callers writing, a read took 32 ms and now takes 0.18 ms (medians,
   M3 Pro, one worker thread), and a disk that hangs no longer stops reads.
 - **Large tenants no longer stop for a log rewrite every few seconds.** All writes wait while the log is
   compacted. That happened after every 1,000 changes, however large the log, and now once the log has
