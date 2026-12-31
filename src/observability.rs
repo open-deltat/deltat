@@ -183,7 +183,9 @@ pub fn log_env_filter(rust_log: Option<&str>) -> tracing_subscriber::EnvFilter {
 pub fn init_tracing() {
     let format = parse_log_format(std::env::var("DELTAT_LOG_FORMAT").ok().as_deref());
     let filter = log_env_filter(std::env::var("RUST_LOG").ok().as_deref());
-    let builder = tracing_subscriber::fmt().with_env_filter(filter);
+    // A line that cannot be written is lost. By default that is reported on stderr, which is usually the
+    // same full disk or closed pipe, and failing to write there panics and ends the server.
+    let builder = tracing_subscriber::fmt().with_env_filter(filter).log_internal_errors(false);
     match format {
         LogFormat::Json => builder.json().init(),
         LogFormat::Text => builder.init(),
