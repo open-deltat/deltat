@@ -20,6 +20,11 @@ All notable changes to deltat are documented here. The format follows
 - **Past bookings are collected every hour**, not every minute, because each time the log is rewritten.
 - **Holds that run out at the same moment are free at the same moment.** They were released one after
   the other, each with its own wait for the disk: 0.7 s for 300, now 4 ms.
+- **`SELECT * FROM resources WHERE parent_id = '…'` reads only the children.** It went through every
+  resource of the tenant: 0.45 ms among 5,000, now 0.06 ms and the same for any number.
+- **Watching a calendar no longer costs memory after the last watcher has left.** About 60 KB stayed until
+  the resource was deleted. After 10,000 calendars had been watched once, the server held 642 MB, now
+  165 MB.
 
 ### Fixed
 - **A damaged record length no longer cuts off the bookings behind it.** If the length of a record in the

@@ -468,9 +468,7 @@ impl DeltaTHandler {
                     ResourceFilter::Roots => {
                         engine.list_resources().await.into_iter().filter(|r| r.parent_id.is_none()).collect()
                     }
-                    ResourceFilter::ChildrenOf(pid) => {
-                        engine.list_resources().await.into_iter().filter(|r| r.parent_id == Some(pid)).collect()
-                    }
+                    ResourceFilter::ChildrenOf(pid) => engine.list_children(&pid).await,
                 };
 
                 Ok(encode_rows(Arc::new(in_format(resources_schema(), format)?), filtered, |e, r| {
@@ -509,11 +507,9 @@ impl DeltaTHandler {
             }
             Command::Listen { channel } => {
                 let resource_id = Self::parse_channel_resource_id(&channel)?;
-                // Reject a LISTEN on a resource that does not exist. Subscribing would create a
-                // NotifyHub broadcast channel (a 256-slot ring) that is reclaimed only on
-                // delete_resource, so reconnect-and-LISTEN cycles on bogus ids would grow tenant
-                // memory without bound. This is the sole origin of Subscribe commands, so gating
-                // here keeps the forwarder path free of phantom subscriptions.
+                // Reject a LISTEN on a resource that does not exist: its caller would wait for changes
+                // that can never come. This is the sole origin of Subscribe commands, so gating here
+                // keeps the forwarder path free of phantom subscriptions.
                 if engine.get_resource(&resource_id).is_none() {
                     return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
                         "ERROR".into(),
@@ -1143,10 +1139,8 @@ pub async fn process_connection_with_auth(
                                     continue;
                                 }
                             };
-                            // Defense in depth against a delete racing between the LISTEN's
-                            // existence check and this Subscribe: never recreate a broadcast channel
-                            // for a resource that no longer exists (it would leak, since only delete
-                            // reclaims it).
+                            // The resource may have been deleted between the LISTEN's existence check
+                            // and this Subscribe: a channel made now would never carry anything.
                             if engine.get_resource(&rid).is_none() {
                                 forget(&rid);
                                 continue;
@@ -1998,8 +1992,8 @@ mod tests {
     #[tokio::test]
     async fn execute_listen_nonexistent_resource_errors() {
         // A LISTEN on a resource that does not exist must be rejected, not silently subscribed:
-        // subscribing would create a NotifyHub ring buffer that is reclaimed only on delete, so
-        // bogus-id LISTENs would leak tenant memory without bound.
+        // its caller would wait for changes that can never come, and a NotifyHub ring buffer would be
+        // held for it as long as the connection stays.
         let (handler, mut rx, engine) = setup_handler_with_subs();
         let rid = Ulid::new(); // never created
         let cmd = Command::Listen { channel: format!("resource_{rid}") };

@@ -21,6 +21,7 @@ pub async fn run_reaper(engine: Arc<Engine>) {
             return;
         }
         expire_due_holds(&engine).await;
+        engine.notify.free_unwatched();
     }
 }
 

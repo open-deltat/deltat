@@ -193,6 +193,12 @@ impl NotifyHub {
         }
     }
 
+    /// Free the channels whose last listener has gone. Each is about 60 KB, so a page that watches one
+    /// calendar after another would otherwise add up to gigabytes on a large tenant.
+    pub fn free_unwatched(&self) {
+        self.channels.retain(|_, sender| sender.receiver_count() > 0);
+    }
+
     /// Remove a channel when its resource is deleted.
     pub fn remove(&self, resource_id: &Ulid) {
         self.channels.remove(resource_id);
@@ -250,6 +256,20 @@ mod tests {
         let r2 = rx2.recv().await.unwrap();
         assert_eq!(r1.event, event);
         assert_eq!(r2.event, event);
+    }
+
+    #[tokio::test]
+    async fn a_channel_nobody_listens_to_any_more_is_freed() {
+        let hub = NotifyHub::new();
+        let (left, watched) = (Ulid::new(), Ulid::new());
+        drop(hub.subscribe(left));
+        let mut rx = hub.subscribe(watched);
+
+        hub.free_unwatched();
+
+        assert_eq!(hub.channels.len(), 1);
+        hub.send(watched, &Notice::of(&Event::ResourceDeleted { id: watched }));
+        assert!(rx.recv().await.is_ok());
     }
 
     #[tokio::test]
