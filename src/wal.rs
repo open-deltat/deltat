@@ -8,7 +8,7 @@
 //! stopping there would drop acknowledged records.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::model::Event;
@@ -51,7 +51,7 @@ const LEGACY_FORMAT_VERSION: u16 = 0;
 
 /// Magic plus the version field. Records start here, so anything reaching for a record
 /// byte by offset has to start from it.
-pub(crate) const HEADER_BYTES: usize = MAGIC.len() + 2;
+const HEADER_BYTES: usize = MAGIC.len() + 2;
 
 /// Where a file's records begin, and which format wrote them.
 ///
@@ -98,6 +98,26 @@ fn mid_log_corruption(offset: u64, what: &str) -> io::Error {
     )
 }
 
+fn only_zeros_left(reader: &mut impl BufRead) -> io::Result<bool> {
+    for byte in reader.bytes() {
+        if byte? != 0 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn starts_with_a_record(bytes: &[u8]) -> bool {
+    let Some((len, rest)) = bytes.split_first_chunk() else {
+        return false;
+    };
+    let len = u32::from_le_bytes(*len) as usize;
+    let Some((payload, rest)) = rest.split_at_checked(len) else {
+        return false;
+    };
+    rest.starts_with(&crc32fast::hash(payload).to_le_bytes()) && bincode::deserialize::<Event>(payload).is_ok()
+}
+
 /// Encode a single event to [len][bincode][crc32] format.
 fn encode_event(writer: &mut impl Write, event: &Event) -> io::Result<()> {
     let payload =
@@ -113,11 +133,25 @@ fn encode_event(writer: &mut impl Write, event: &Event) -> io::Result<()> {
 /// Every wait for the disk goes through here, so that a test can go without.
 fn fsync(file: &File) -> io::Result<()> {
     #[cfg(test)]
+    if FAIL_NEXT_FSYNC.replace(false) {
+        return Err(io::Error::other("injected fsync failure"));
+    }
+    #[cfg(test)]
     if NoFsync::active() {
         return Ok(());
     }
     file.sync_all()
 }
+
+/// Make the next fsync on this thread fail, after its bytes have reached the file: that is how a real
+/// one fails.
+#[cfg(test)]
+pub(crate) fn fail_next_fsync() {
+    FAIL_NEXT_FSYNC.set(true);
+}
+
+#[cfg(test)]
+thread_local!(static FAIL_NEXT_FSYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
 
 /// While this lives, logs written on this thread are not fsynced. For tests that restart thousands of
 /// times: only a power loss tells the difference, and a restart inside one process has none.
@@ -152,12 +186,15 @@ impl Drop for NoFsync {
 /// - `len` is the byte length of the bincode payload (not including the CRC).
 /// - Truncated last entry (crash) is discarded on replay and cut off by `open`.
 pub struct Wal {
-    writer: BufWriter<File>,
+    file: File,
+    /// Records appended since the last flush.
+    buffer: Vec<u8>,
+    /// Where the last good flush ended. Bytes past it belong to nobody who was told "written".
+    durable_len: u64,
     path: PathBuf,
     appends_since_compact: u64,
-    /// Set when a flush failed and `recover` could not re-establish a clean tail, or when a
-    /// compaction could not make its rename durable. Every append
-    /// errors while poisoned (each failed flush retries recovery), so nothing is ever
+    /// Set when a flush failed, until `recover` has cut the file back, and when a compaction could
+    /// not make its rename durable. Every append errors while poisoned, so nothing is ever
     /// acknowledged behind bytes replay will stop at.
     poisoned: bool,
 }
@@ -168,6 +205,8 @@ impl Wal {
     /// append would land AFTER the bad bytes and vanish on the next replay, which stops there.
     /// Errors on mid-log corruption, exactly like `replay`.
     pub fn open(path: &Path) -> io::Result<Self> {
+        // The copy of a compaction the server was killed in: never read, and as big as the log.
+        let _ = fs::remove_file(path.with_extension("wal.tmp"));
         let (events, scanned_len, version) = Self::scan(path)?;
 
         // Migrate an older-format file BEFORE it can take a single new record. Appending
@@ -186,7 +225,7 @@ impl Wal {
             scanned_len
         };
 
-        let file = OpenOptions::new()
+        let mut file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)?;
@@ -194,39 +233,34 @@ impl Wal {
             file.set_len(valid_len)?;
             fsync(&file)?;
         }
-        let mut writer = BufWriter::new(file);
-        if writer.get_ref().metadata()?.len() == 0 {
-            write_header(&mut writer)?;
-            writer.flush()?;
-            fsync(writer.get_ref())?;
+        if file.metadata()?.len() == 0 {
+            write_header(&mut file)?;
+            fsync(&file)?;
+            // Without this a power loss can take a new file away whole, records and all.
+            Self::sync_directory(path)?;
         }
         Ok(Self {
-            writer,
+            durable_len: file.metadata()?.len(),
+            file,
+            buffer: Vec::new(),
             path: path.to_path_buf(),
             appends_since_compact: 0,
             poisoned: false,
         })
     }
 
-    /// Reset after a failed flush: the file tail may hold a torn record, and the buffer may hold
-    /// bytes whose callers were already told they are lost. Discard the buffer without flushing
-    /// it and reopen, truncating back to the last good record boundary, so the next append is
-    /// again durable-then-visible. On failure the WAL stays poisoned (see `poisoned`).
+    /// Reset after a failed flush. Its records may be torn, or whole in the file and still not on
+    /// disk, and their callers were told they failed either way. So the file goes back to where the
+    /// last good flush ended, not to its last readable record. On failure the WAL stays poisoned.
     pub fn recover(&mut self) -> io::Result<()> {
-        match Self::open(&self.path) {
-            Ok(fresh) => {
-                let stale = std::mem::replace(&mut self.writer, fresh.writer);
-                // into_parts discards the stale writer WITHOUT flushing; a plain drop would
-                // flush its buffered bytes onto the freshly truncated tail.
-                let _ = stale.into_parts();
-                self.poisoned = false;
-                Ok(())
-            }
-            Err(e) => {
-                self.poisoned = true;
-                Err(e)
-            }
-        }
+        self.poisoned = true;
+        self.buffer.clear();
+        self.file.set_len(self.durable_len)?;
+        fsync(&self.file)?;
+        // For a swap whose rename is not durable yet (see `swap_compact_file`).
+        Self::sync_directory(&self.path)?;
+        self.poisoned = false;
+        Ok(())
     }
 
     /// Append a single event to the WAL and fsync. Used by tests only.
@@ -237,24 +271,29 @@ impl Wal {
         self.flush_sync()
     }
 
-    /// Append a single event to the BufWriter without flushing or syncing.
+    /// Append a single event to the buffer without writing or syncing.
     /// Call `flush_sync()` after the batch to durably commit all buffered events.
     pub fn append_buffered(&mut self, event: &Event) -> io::Result<()> {
         if self.poisoned {
             return Err(io::Error::other("WAL poisoned by an earlier flush failure"));
         }
-        encode_event(&mut self.writer, event)?;
+        encode_event(&mut self.buffer, event)?;
         self.appends_since_compact += 1;
         Ok(())
     }
 
-    /// Flush the BufWriter and fsync the underlying file.
+    /// Write the buffer and fsync the file. A failure poisons the WAL until `recover`.
     pub fn flush_sync(&mut self) -> io::Result<()> {
         if self.poisoned {
             return Err(io::Error::other("WAL poisoned by an earlier flush failure"));
         }
-        self.writer.flush()?;
-        fsync(self.writer.get_ref())
+        self.poisoned = true;
+        self.file.write_all(&self.buffer)?;
+        fsync(&self.file)?;
+        self.poisoned = false;
+        self.durable_len += self.buffer.len() as u64;
+        self.buffer.clear();
+        Ok(())
     }
 
     /// Return the WAL file path.
@@ -266,8 +305,14 @@ impl Wal {
     /// This is the slow I/O phase. Call OUTSIDE the WAL lock.
     pub fn write_compact_file(path: &Path, events: &[Event]) -> io::Result<()> {
         let tmp_path = path.with_extension("wal.tmp");
-        let file = File::create(&tmp_path)?;
-        let mut writer = BufWriter::new(file);
+        // The usual reason to fail is a full disk, and half a copy would keep it full.
+        Self::write_log(&tmp_path, events).inspect_err(|_| {
+            let _ = fs::remove_file(&tmp_path);
+        })
+    }
+
+    fn write_log(path: &Path, events: &[Event]) -> io::Result<()> {
+        let mut writer = BufWriter::new(File::create(path)?);
         write_header(&mut writer)?;
         for event in events {
             encode_event(&mut writer, event)?;
@@ -283,10 +328,11 @@ impl Wal {
     /// place and in use. After the rename nothing may go to the old one: no restart reads it.
     pub fn swap_compact_file(&mut self) -> io::Result<()> {
         let file = OpenOptions::new().append(true).open(self.path.with_extension("wal.tmp"))?;
+        let durable_len = file.metadata()?.len();
         fs::rename(self.path.with_extension("wal.tmp"), &self.path)?;
-        // (The old writer's fd points at the unlinked pre-rename inode; its drop-flush goes nowhere
-        // visible.)
-        self.writer = BufWriter::new(file);
+        self.file = file;
+        self.durable_len = durable_len;
+        self.buffer.clear();
         self.appends_since_compact = 0;
         // Poisoned until the rename is durable: a power loss could still bring the old file back,
         // without whatever was acknowledged into the new one. Clean after that, since the rewrite
@@ -355,6 +401,14 @@ impl Wal {
                 Err(e) => return Err(e),
             }
             let len = u32::from_le_bytes(len_buf) as usize;
+            // No record is empty. Zeros up to the end are what a power loss leaves where a file had
+            // grown and its bytes had not been written yet.
+            if len == 0 {
+                if only_zeros_left(&mut reader)? {
+                    break;
+                }
+                return Err(mid_log_corruption(valid_len, "record has no length"));
+            }
             // Reject an implausible length before allocating, so a corrupt prefix cannot drive a
             // multi-gigabyte allocation ahead of the CRC check. The record's extent is unknowable,
             // so classify by size: a single torn append leaves at most one record's worth of bytes
@@ -405,6 +459,15 @@ impl Wal {
                 Err(_) => return Err(mid_log_corruption(valid_len, "record fails to decode")),
             }
             valid_len = record_end;
+        }
+
+        // What is left was taken for the torn end of the last write, at most one record long. A crash
+        // tears only the end, so an intact record in there means the length before it is damaged.
+        let mut rest = Vec::new();
+        reader.seek(SeekFrom::Start(valid_len))?;
+        reader.read_to_end(&mut rest)?;
+        if (1..rest.len()).any(|at| starts_with_a_record(&rest[at..])) {
+            return Err(mid_log_corruption(valid_len, "damaged record length"));
         }
 
         Ok((events, valid_len, version))
@@ -857,6 +920,93 @@ mod tests {
         let replayed = Wal::replay(&path).unwrap();
         assert_eq!(replayed, vec![first, second]);
 
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_record_whose_flush_failed_is_gone_after_recovery() {
+        // The bytes of a failed flush can be whole in the file. Its callers were told it failed, and
+        // the disk may still lose them, so they must not come back as records.
+        let path = tmp_path("failed_fsync.wal");
+        let _ = fs::remove_file(&path);
+        let (first, failed, second) = (create_event(), create_event(), create_event());
+        let mut wal = Wal::open(&path).unwrap();
+        wal.append(&first).unwrap();
+
+        fail_next_fsync();
+        wal.append(&failed).unwrap_err();
+        wal.append(&second).expect_err("no write is accepted before the recovery");
+        wal.recover().unwrap();
+        wal.append(&second).unwrap();
+
+        assert_eq!(Wal::replay(&path).unwrap(), vec![first, second]);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_damaged_length_before_intact_records_is_refused_and_nothing_is_cut_off() {
+        // A length that points past the end of the file looks like a torn last record. Taking it for
+        // one would cut off every record behind it, all of them acknowledged.
+        let path = tmp_path("damaged_length.wal");
+        for damaged_len in [5_000u32, u32::MAX] {
+            let _ = fs::remove_file(&path);
+            {
+                let mut wal = Wal::open(&path).unwrap();
+                for _ in 0..5 {
+                    wal.append(&create_event()).unwrap();
+                }
+            }
+            let mut bytes = fs::read(&path).unwrap();
+            let record = (bytes.len() - HEADER_BYTES) / 5;
+            let second = HEADER_BYTES + record;
+            bytes[second..second + 4].copy_from_slice(&damaged_len.to_le_bytes());
+            fs::write(&path, &bytes).unwrap();
+
+            assert_eq!(Wal::replay(&path).unwrap_err().kind(), io::ErrorKind::InvalidData);
+            assert!(Wal::open(&path).is_err());
+            assert_eq!(fs::read(&path).unwrap(), bytes, "a refused log must stay as it was");
+        }
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn zeros_left_at_the_end_by_a_power_loss_are_cut_off() {
+        // A file system can keep the new length of a file and lose the bytes, which then read as zeros.
+        let path = tmp_path("zero_tail.wal");
+        let _ = fs::remove_file(&path);
+        let (first, second) = (create_event(), create_event());
+        Wal::open(&path).unwrap().append(&first).unwrap();
+        OpenOptions::new().append(true).open(&path).unwrap().write_all(&[0u8; 4096]).unwrap();
+
+        Wal::open(&path).unwrap().append(&second).unwrap();
+        assert_eq!(Wal::replay(&path).unwrap(), vec![first, second]);
+
+        // Zeros with a record behind them are a hole in the log, not its end.
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(&[0u8; 4096]).unwrap();
+        write_raw_record(&mut f, &create_event(), None);
+        assert!(Wal::open(&path).is_err());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_compaction_that_did_not_finish_leaves_no_copy_behind() {
+        let path = tmp_path("unfinished_compaction.wal");
+        let _ = fs::remove_file(&path);
+        let copy = path.with_extension("wal.tmp");
+        let mut wal = Wal::open(&path).unwrap();
+        wal.append(&create_event()).unwrap();
+
+        // It failed, as on a full disk, which half a copy would keep full.
+        fail_next_fsync();
+        Wal::write_compact_file(&path, &[create_event()]).unwrap_err();
+        assert!(!copy.exists(), "a failed compaction left its copy");
+
+        // The server was killed in the middle of one.
+        fs::write(&copy, b"half a copy").unwrap();
+        drop(wal);
+        Wal::open(&path).unwrap();
+        assert!(!copy.exists(), "the copy of a killed compaction outlived the restart");
         let _ = fs::remove_file(&path);
     }
 

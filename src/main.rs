@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tokio::net::TcpListener;
@@ -107,6 +107,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Ensure data directory exists
     std::fs::create_dir_all(&data_dir)?;
+    let _lock = deltat::tenant::lock_data_dir(Path::new(&data_dir))?;
 
     let tenant_manager = Arc::new(
         TenantManager::new(PathBuf::from(&data_dir), compact_threshold, gc_retention_ms)
@@ -149,6 +150,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Ok(conn) => conn,
                     Err(e) => {
                         tracing::error!("accept error: {e}");
+                        // Out of file handles, this fails again at once until a connection closes.
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                         continue;
                     }
                 };
@@ -198,8 +201,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // Wait for in-flight connections to finish (up to 10s)
+    // Wait for running statements to finish (up to 10s)
     info!("draining connections...");
+    tenant_manager.stopping.cancel();
     let drain_deadline = tokio::time::sleep(std::time::Duration::from_secs(10));
     tokio::pin!(drain_deadline);
 

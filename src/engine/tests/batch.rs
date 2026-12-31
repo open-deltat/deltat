@@ -55,6 +55,25 @@ async fn a_batch_that_never_reached_the_disk_is_never_seen() {
     assert_eq!(engine.store.resource_ids(), vec![rid]);
 }
 
+/// People buying two seats each share a wait for the disk, as people buying one do.
+#[tokio::test]
+async fn batches_sent_at_the_same_time_share_a_flush() {
+    let engine = Arc::new(engine("batches_share_a_flush.wal"));
+    let seats = resources(&engine, 16).await;
+    engine.wal_faults.delay_ms.store(20, Ordering::Relaxed);
+    let before = engine.wal_faults.flushes.load(Ordering::Relaxed);
+
+    let orders = seats.chunks(2).map(|pair| {
+        let expires_at = engine.now_ms() + H;
+        engine.batch_place_holds(pair.iter().map(|seat| (Ulid::new(), *seat, Span::new(0, H), expires_at)).collect())
+    });
+    futures::future::try_join_all(orders).await.unwrap();
+
+    // The first may leave alone; everything that queues behind it goes together.
+    let flushes = engine.wal_faults.flushes.load(Ordering::Relaxed) - before;
+    assert!(flushes <= 2, "8 orders waited for {flushes} flushes");
+}
+
 // ── Rules ────────────────────────────────────────────────────────
 
 #[tokio::test]

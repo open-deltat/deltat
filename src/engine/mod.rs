@@ -49,24 +49,20 @@ pub(super) struct Announcement {
     pub(super) recipients: Vec<Ulid>,
 }
 
+/// Events to write under one fsync, shared with every other append waiting at that moment. A failed
+/// fsync, or a crash before it, leaves none of them durable. They remain independent length+CRC
+/// records, so this does NOT guarantee all-or-none against a power loss between two of them: replay
+/// discards the torn tail and keeps the prefix. Use several only where a kept prefix is safe, as for
+/// a batch of holds, which expire on their own. Where it is not, write one record: that is why hold
+/// commits are a single `HoldsCommitted`.
+pub(super) struct Append {
+    pub(super) events: Vec<Event>,
+    pub(super) announce: Vec<Announcement>,
+    pub(super) response: oneshot::Sender<io::Result<()>>,
+}
+
 pub(super) enum WalCommand {
-    Append {
-        event: Event,
-        announce: Vec<Announcement>,
-        response: oneshot::Sender<io::Result<()>>,
-    },
-    /// Append several events under a single fsync. An fsync error, or a crash before the flush,
-    /// leaves none of them durable. They remain independent length+CRC records, so this does NOT
-    /// guarantee all-or-none against a torn write between them (a power loss or write error
-    /// after one record's bytes reach disk but before the next's): replay discards the torn tail
-    /// and keeps the prefix. Use it only where a kept prefix is safe, as for a batch of holds,
-    /// which expire on their own. Where it is not, write one record: that is why hold commits are
-    /// a single `HoldsCommitted`.
-    AppendAtomic {
-        events: Vec<Event>,
-        announce: Vec<Announcement>,
-        response: oneshot::Sender<io::Result<()>>,
-    },
+    Append(Append),
     /// Start recording every event acked from here on, until the matching `Compact` arrives.
     /// `compact_wal` sends this BEFORE it snapshots: appends processed after it are fsynced into
     /// the old file (and acked), which the compaction swap replaces, so the `Compact` handler
@@ -90,24 +86,15 @@ pub(super) enum WalCommand {
     },
 }
 
-impl WalCommand {
-    /// One record joins the shared group commit; several flush together as `AppendAtomic`, whose
-    /// doc says when that is safe.
-    fn append(events: Vec<Event>, announce: Vec<Announcement>, response: oneshot::Sender<io::Result<()>>) -> Self {
-        match <[Event; 1]>::try_from(events) {
-            Ok([event]) => WalCommand::Append { event, announce, response },
-            Err(events) => WalCommand::AppendAtomic { events, announce, response },
-        }
-    }
-}
-
-/// Faults a test can inject into the writer: a delay before each flush, and one failed flush. Also
-/// counts the flushes, so a test of how often a write waits for the disk needs no stopwatch.
+/// Faults a test can inject into the writer: a delay before each flush, a disk that keeps the thread
+/// waiting, and one failed flush. Also counts the flushes, so a test of how often a write waits for
+/// the disk needs no stopwatch.
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct WalFaults {
     pub(crate) flushes: std::sync::atomic::AtomicUsize,
     pub(crate) delay_ms: std::sync::atomic::AtomicU64,
+    pub(crate) disk_hangs_ms: std::sync::atomic::AtomicU64,
     pub(crate) fail_next_flush: std::sync::atomic::AtomicBool,
 }
 
@@ -138,26 +125,20 @@ struct Writer {
     faults: Arc<WalFaults>,
 }
 
-struct Pending {
-    event: Event,
-    announce: Vec<Announcement>,
-    response: oneshot::Sender<io::Result<()>>,
-}
-
 impl Writer {
     /// Block for a command; for an append, also take every append already queued (the batch window),
     /// then flush them as one. A non-append found while draining is handled after the batch.
     async fn run(mut self, mut rx: mpsc::Receiver<WalCommand>) {
         while let Some(cmd) = rx.recv().await {
-            let WalCommand::Append { event, announce, response } = cmd else {
+            let WalCommand::Append(first) = cmd else {
                 self.handle(cmd).await;
                 continue;
             };
-            let mut batch = vec![Pending { event, announce, response }];
+            let mut batch = vec![first];
             let mut after = None;
             while let Ok(next) = rx.try_recv() {
                 match next {
-                    WalCommand::Append { event, announce, response } => batch.push(Pending { event, announce, response }),
+                    WalCommand::Append(append) => batch.push(append),
                     other => {
                         after = Some(other);
                         break;
@@ -171,32 +152,23 @@ impl Writer {
         }
     }
 
-    async fn commit_batch(&mut self, batch: Vec<Pending>) {
-        let events: Vec<&Event> = batch.iter().map(|p| &p.event).collect();
+    async fn commit_batch(&mut self, batch: Vec<Append>) {
+        let events: Vec<&Event> = batch.iter().flat_map(|append| &append.events).collect();
         let result = self.write(&events).await;
         if result.is_ok() {
             self.advance(batch.len() as u64);
             self.record(events.into_iter().cloned());
-            for pending in &batch {
-                self.announce(&pending.announce);
+            for append in &batch {
+                self.announce(&append.announce);
             }
         }
-        for pending in batch {
-            let _ = pending.response.send(copy(&result));
+        for append in batch {
+            let _ = append.response.send(copy(&result));
         }
     }
 
     async fn handle(&mut self, cmd: WalCommand) {
         match cmd {
-            WalCommand::AppendAtomic { events, announce, response } => {
-                let result = self.write(&events.iter().collect::<Vec<_>>()).await;
-                if result.is_ok() {
-                    self.advance(1);
-                    self.record(events.into_iter());
-                    self.announce(&announce);
-                }
-                let _ = response.send(result);
-            }
             WalCommand::CompactBegin { response } => {
                 self.recording = Some(Vec::new());
                 let _ = response.send(());
@@ -207,7 +179,7 @@ impl Writer {
             WalCommand::AppendsSinceCompact { response } => {
                 let _ = response.send(self.wal.appends_since_compact());
             }
-            WalCommand::Append { .. } => unreachable!("appends are batched by run"),
+            WalCommand::Append(_) => unreachable!("appends are batched by run"),
         }
     }
 
@@ -232,13 +204,16 @@ impl Writer {
         if result.is_err() {
             self.stop();
         }
+        // Back onto a worker thread, which `wait_for_disk` gave away. From outside one, the caller's
+        // answer would queue behind every watcher woken before it: 3 ms with 1,000 of them.
+        tokio::task::yield_now().await;
         result
     }
 
     fn append_and_sync(&mut self, events: &[&Event]) -> io::Result<()> {
         #[cfg(test)]
         if self.faults.fail_next_flush.swap(false, Ordering::Relaxed) {
-            return Err(io::Error::other("injected flush failure"));
+            crate::wal::fail_next_fsync();
         }
         let appended = events.iter().try_for_each(|event| {
             self.wal.append_buffered(event).inspect_err(|_| {
@@ -247,14 +222,20 @@ impl Writer {
         });
         // Always flush, even after an append error, so partially buffered bytes don't leak into a
         // later write (the callers are told this flush failed).
-        let flushed = self.wal.flush_sync().inspect_err(|_| {
+        let flushed = wait_for_disk(|| {
+            #[cfg(test)]
+            std::thread::sleep(std::time::Duration::from_millis(self.faults.disk_hangs_ms.load(Ordering::Relaxed)));
+            self.wal.flush_sync()
+        })
+        .inspect_err(|_| {
             metrics::counter!(crate::observability::WAL_ERRORS_TOTAL, "kind" => "flush").increment(1);
         });
         appended.and(flushed)
     }
 
-    /// Stop the tenant after a failed flush. The torn tail is cut back to the last good record first,
-    /// because the rebuild may start the moment anyone sees the stop, and must replay a clean log.
+    /// Stop the tenant after a failed flush. What failed is cut from the log first, because the
+    /// rebuild may start the moment anyone sees the stop: it would replay what was refused, and a cut
+    /// after it could take away what the rebuilt tenant has written.
     fn stop(&mut self) {
         recover_wal(&mut self.wal);
         self.state.send_replace(LogState::Stopped);
@@ -300,7 +281,9 @@ impl Writer {
         // The rewrite and swap run inline in this single writer task, so every write on the
         // tenant queues behind this duration.
         let compact_start = std::time::Instant::now();
-        let result = Wal::write_compact_file(self.wal.path(), &events).and_then(|()| self.wal.swap_compact_file());
+        let result = wait_for_disk(|| {
+            Wal::write_compact_file(self.wal.path(), &events).and_then(|()| self.wal.swap_compact_file())
+        });
         metrics::histogram!(crate::observability::WAL_COMPACTION_DURATION_SECONDS)
             .record(compact_start.elapsed().as_secs_f64());
         // A successful swap replaces whatever tail a failed flush left, clearing the poisoned
@@ -309,6 +292,16 @@ impl Writer {
             wal_poisoned_gauge(&self.wal).set(0.0);
         }
         result
+    }
+}
+
+/// Run `work` without taking a worker thread from the reads: a server with one core has only one, and
+/// each write would stop every read for as long as the disk takes. A single-threaded runtime (most
+/// tests) has no other thread to hand over to.
+fn wait_for_disk<T>(work: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::current().runtime_flavor() {
+        tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(work),
+        _ => work(),
     }
 }
 
@@ -321,9 +314,8 @@ fn copy(result: &io::Result<()>) -> io::Result<()> {
     result.as_ref().map(|_| ()).map_err(|e| io::Error::new(e.kind(), e.to_string()))
 }
 
-/// A failed flush may leave a torn record on disk. Discard the buffer and cut the file back to the
-/// last good record boundary, so the rebuild that follows the stop replays a clean log. A failed
-/// recovery leaves the WAL poisoned as well, which the gauge reports.
+/// Cut what a failed flush left in the log. A failed recovery leaves the WAL poisoned, which the
+/// gauge reports.
 fn recover_wal(wal: &mut Wal) {
     match wal.recover() {
         Ok(()) => wal_poisoned_gauge(wal).set(0.0),
@@ -600,7 +592,7 @@ impl Engine {
         }
         self.claim_new_ids(&records)?;
         *queued += 1;
-        room.send(WalCommand::append(records, announce, response));
+        room.send(WalCommand::Append(Append { events: records, announce, response }));
         Ok(outcome)
     }
 

@@ -6,8 +6,6 @@
 use crate::engine::*;
 use super::helpers::*;
 
-use std::path::Path;
-
 use crate::observability::{
     BOOKINGS_CREATED_TOTAL, BOOKINGS_DELETED_TOTAL, GC_INTERVALS_COLLECTED_TOTAL,
     HOLDS_COMMITTED_TOTAL, HOLDS_EXPIRED_TOTAL, HOLDS_PLACED_TOTAL, HOLDS_RELEASED_TOTAL,
@@ -16,6 +14,7 @@ use crate::observability::{
 };
 
 use crate::test_metrics::{block_on, with_metrics};
+use crate::wal::fail_next_fsync;
 
 fn create_event() -> Event {
     Event::ResourceCreated {
@@ -25,26 +24,6 @@ fn create_event() -> Event {
         capacity: 1,
         buffer_after: None,
     }
-}
-
-/// XOR one byte of the file in place. Applied to the first payload byte of the first record
-/// (offset 4, past the length prefix) it makes that record's CRC fail; with a valid record
-/// after it that is mid-log corruption, which `Wal::open` refuses, so `recover` fails.
-/// Corrupts a byte of the first record's payload. Offsets are measured from the end of the WAL
-/// header, so the file stays identifiable as a WAL and the damage lands where a real torn write
-/// would leave it.
-fn flip_record_byte(path: &Path, offset: u64) {
-    flip_byte(path, crate::wal::HEADER_BYTES as u64 + offset)
-}
-
-fn flip_byte(path: &Path, offset: u64) {
-    use std::io::{Read, Seek, SeekFrom, Write};
-    let mut f = std::fs::OpenOptions::new().read(true).write(true).open(path).unwrap();
-    let mut b = [0u8; 1];
-    f.seek(SeekFrom::Start(offset)).unwrap();
-    f.read_exact(&mut b).unwrap();
-    f.seek(SeekFrom::Start(offset)).unwrap();
-    f.write_all(&[b[0] ^ 0xFF]).unwrap();
 }
 
 // ── booking-domain counters ──────────────────────────────────
@@ -156,9 +135,8 @@ fn gc_counter_matches_collected_return() {
 
 #[test]
 fn commit_and_batch_fsyncs_record_flush_histograms() {
-    // Four flushes: three group-commit singles (create, place, and the commit, which is one
-    // HoldsCommitted record) and a two-booking batch through AppendAtomic. The 2.0 batch-size
-    // sample and the fourth duration sample can only come from the AppendAtomic branch.
+    // Four flushes: three single records (create, place, and the commit, which is one HoldsCommitted
+    // record) and a two-booking batch.
     let (log, _) = with_metrics(|| {
         block_on(async {
             let path = test_wal_path("metrics_commit_fsync.wal");
@@ -203,12 +181,8 @@ fn wal_poisoned_gauge_follows_poison_state() {
     let (log, _) = with_metrics(|| {
         let path = test_wal_path("metrics_poison_gauge.wal");
         let mut wal = Wal::open(&path).unwrap();
-        wal.append(&create_event()).unwrap();
-        wal.append(&create_event()).unwrap();
-
-        flip_record_byte(&path, 4);
+        fail_next_fsync();
         recover_wal(&mut wal);
-        flip_record_byte(&path, 4);
         recover_wal(&mut wal);
     });
 
@@ -220,13 +194,10 @@ fn wal_errors_counted_on_poisoned_append_and_flush() {
     let (log, _) = with_metrics(|| {
         let path = test_wal_path("metrics_wal_errors.wal");
         let mut wal = Wal::open(&path).unwrap();
-        wal.append(&create_event()).unwrap();
-        wal.append(&create_event()).unwrap();
-        flip_record_byte(&path, 4);
-        recover_wal(&mut wal);
+        fail_next_fsync();
+        wal.recover().unwrap_err();
 
-        // Poisoned: the group-commit path and the AppendAtomic path must each count their
-        // failed append and failed flush.
+        // Poisoned: both the failed append and the failed flush count.
         let mut writer = Writer {
             wal,
             recording: None,
@@ -236,20 +207,11 @@ fn wal_errors_counted_on_poisoned_append_and_flush() {
         };
         block_on(async {
             let (tx, mut rx) = oneshot::channel();
-            writer.commit_batch(vec![Pending { event: create_event(), announce: Vec::new(), response: tx }]).await;
-            assert!(rx.try_recv().unwrap().is_err());
-
-            // The failure stopped the tenant, which would refuse the next write before touching
-            // the WAL. Clear it to reach the atomic path's own append and flush.
-            writer.state.send_replace(LogState::Flushed(0));
-            let (tx, mut rx) = oneshot::channel();
-            writer
-                .handle(WalCommand::AppendAtomic { events: vec![create_event()], announce: Vec::new(), response: tx })
-                .await;
+            writer.commit_batch(vec![Append { events: vec![create_event()], announce: Vec::new(), response: tx }]).await;
             assert!(rx.try_recv().unwrap().is_err());
         });
     });
 
-    assert_eq!(log.counter_total(WAL_ERRORS_TOTAL, &[("kind", "append")]), 2);
-    assert_eq!(log.counter_total(WAL_ERRORS_TOTAL, &[("kind", "flush")]), 2);
+    assert_eq!(log.counter_total(WAL_ERRORS_TOTAL, &[("kind", "append")]), 1);
+    assert_eq!(log.counter_total(WAL_ERRORS_TOTAL, &[("kind", "flush")]), 1);
 }

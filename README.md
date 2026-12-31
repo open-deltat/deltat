@@ -219,6 +219,11 @@ binary and leaves the log alone:
 docker compose pull && docker compose up -d
 ```
 
+Only one server can use a data directory. A second one refuses to start, so a deployment has to stop
+the old version before it starts the new one. A rolling update, which overlaps them, will fail. Versions
+up to 0.5.0 do not check this: two of them on one directory lose bookings, and so does one of them next
+to a newer version.
+
 The compose file pins a version rather than tracking `latest`, so a restart never moves you to
 a release you did not choose. Set `DELTAT_VERSION` to pick another one.
 
