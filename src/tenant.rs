@@ -3,16 +3,38 @@
 //! The pgwire database name selects the tenant, and engines are created lazily on first use.
 //! Names are sanitized so a tenant can never escape its own data directory.
 
-use std::path::PathBuf;
+use std::fs::{File, TryLockError};
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
+use tokio_util::sync::CancellationToken;
 
 use crate::engine::Engine;
 use crate::limits::*;
 use crate::notify::NotifyHub;
 use crate::reaper;
+
+/// Keep every other server off `data_dir` for as long as the returned file is open. Two servers on one
+/// folder both accept the same time, and a compaction by either throws away what the other has written.
+/// The system gives the lock back when the process ends, however it ends.
+pub fn lock_data_dir(data_dir: &Path) -> io::Result<File> {
+    let lock = File::create(data_dir.join(".lock"))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(TryLockError::WouldBlock) => Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!("another deltat is using {}; stop it before you start this one", data_dir.display()),
+        )),
+        // Some network file systems have no locks. Refusing there would keep a server down that ran before.
+        Err(TryLockError::Error(e)) => {
+            tracing::warn!("cannot lock {}, so make sure that no other deltat uses it: {e}", data_dir.display());
+            Ok(lock)
+        }
+    }
+}
 
 /// Manages per-tenant engines. Each tenant gets its own Engine + WAL + reaper.
 /// Tenant = database name from the pgwire connection.
@@ -22,6 +44,9 @@ pub struct TenantManager {
     compact_threshold: u64,
     gc_retention_ms: i64,
     max_hold_ttl_ms: i64,
+    /// Cancelled when the server is told to stop: a connection then closes once it has answered the
+    /// statement it is running.
+    pub stopping: CancellationToken,
 }
 
 impl TenantManager {
@@ -32,6 +57,7 @@ impl TenantManager {
             compact_threshold,
             gc_retention_ms,
             max_hold_ttl_ms: DEFAULT_MAX_HOLD_TTL_MS,
+            stopping: CancellationToken::new(),
         }
     }
 

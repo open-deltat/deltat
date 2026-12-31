@@ -261,8 +261,16 @@ impl Engine {
     /// caller cannot tell a dropped row from a deleted resource. Locks are taken one at a time
     /// (never nested), so this cannot deadlock with sorted batch acquisition.
     pub async fn list_resources(&self) -> Vec<ResourceInfo> {
-        let mut result = Vec::new();
-        for rid in self.store.resource_ids() {
+        self.resource_infos(self.store.resource_ids()).await
+    }
+
+    pub async fn list_children(&self, parent_id: &Ulid) -> Vec<ResourceInfo> {
+        self.resource_infos(self.store.get_children(parent_id)).await
+    }
+
+    async fn resource_infos(&self, ids: Vec<Ulid>) -> Vec<ResourceInfo> {
+        let mut result = Vec::with_capacity(ids.len());
+        for rid in ids {
             if let Some(info) = self.resource_info(&rid).await {
                 result.push(info);
             }

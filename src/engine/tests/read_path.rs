@@ -56,6 +56,26 @@ async fn a_hold_is_readable_while_its_sync_is_still_in_flight() {
     placing.await.unwrap().unwrap();
 }
 
+/// One worker thread is what a server with one core has. A disk that hangs must not take it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn reads_are_answered_on_the_only_worker_while_the_disk_hangs() {
+    let (engine, rid) = engine_with_resource(&test_wal_path("rp_one_worker.wal")).await;
+    engine.wal_faults.disk_hangs_ms.store(SLOW_SYNC_MS, std::sync::atomic::Ordering::Relaxed);
+    let placing = {
+        let engine = engine.clone();
+        tokio::spawn(async move { engine.place_hold(Ulid::new(), rid, Span::new(1000, 2000), now_ms() + H).await })
+    };
+    // Tokio's timers run on the worker this is about, so they would wait along with it.
+    std::thread::sleep(QUICK);
+
+    let asked = std::time::Instant::now();
+    let reading = tokio::spawn(async move { engine.compute_availability(rid, 0, 10_000, None).await });
+    let free = reading.await.unwrap().unwrap();
+    assert!(asked.elapsed() < QUICK, "a read waited {:?} for the disk", asked.elapsed());
+    assert_eq!(free, vec![Span::new(0, 1000), Span::new(2000, 10_000)]);
+    placing.await.unwrap().unwrap();
+}
+
 /// Proof that each kind of append is counted once on both sides: one too few flushed, and `settled`
 /// would wait for ever.
 #[tokio::test]

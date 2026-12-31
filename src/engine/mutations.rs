@@ -716,7 +716,7 @@ impl Engine {
     /// a snapshot that sees the change was taken after its record was queued, so the record is
     /// flushed or refused before that snapshot is written. A failed flush stops the tenant, so the
     /// not-yet-durable change is never built on. Subscribers hear of it once durable, from the
-    /// writer, in log order. One record joins the shared group commit; several flush together.
+    /// writer, in log order.
     async fn persist_early(
         &self,
         mut locked: Locked,
