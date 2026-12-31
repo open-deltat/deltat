@@ -4,50 +4,7 @@ All notable changes to deltat are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project aims to follow
 [Semantic Versioning](https://semver.org/) once the wire/storage format is frozen for 1.0.
 
-## [Unreleased]
-
-### Changed
-- **People booking several seats at once no longer queue for the disk one after the other.** Multi-row
-  statements now share a flush with whatever else is waiting, as single rows always did. With 16 callers
-  holding three seats each, one took 98 ms and now takes 12 ms (medians, M3 Pro).
-- **On a server with one core, reads no longer wait for the disk.** Each write held the only worker thread
-  until its flush was done. With four callers writing, a read took 32 ms and now takes 0.18 ms (medians,
-  M3 Pro, one worker thread), and a disk that hangs no longer stops reads.
-- **Large tenants no longer stop for a log rewrite every few seconds.** All writes wait while the log is
-  compacted. That happened after every 1,000 changes, however large the log, and now once the log has
-  doubled. `DELTAT_COMPACT_THRESHOLD` is still the least number of changes. The log can take up to about
-  twice the space it needs in between. With 500,000 bookings the longest wait was 7.5 s and is now 0.08 s.
-- **Past bookings are collected every hour**, not every minute, because each time the log is rewritten.
-- **Holds that run out at the same moment are free at the same moment.** They were released one after
-  the other, each with its own wait for the disk: 0.7 s for 300, now 4 ms.
-- **`SELECT * FROM resources WHERE parent_id = '…'` reads only the children.** It went through every
-  resource of the tenant: 0.45 ms among 5,000, now 0.06 ms and the same for any number.
-- **Watching a calendar no longer costs memory after the last watcher has left.** About 60 KB stayed until
-  the resource was deleted. After 10,000 calendars had been watched once, the server held 642 MB, now
-  165 MB.
-
-### Fixed
-- **A damaged record length no longer cuts off the bookings behind it.** If the length of a record in the
-  last megabyte of the log was damaged, opening the log took everything from there on for a torn last
-  write and removed it for good. The log is now refused and left as it was, as for any other damage in
-  the middle.
-- **A write refused because the disk failed no longer comes back.** Its record could be whole in the log
-  although its caller had been told it failed, and the rebuilt tenant then showed that booking.
-- **A full disk stays as full as the data makes it.** A compaction that ran out of space left its
-  half-written copy behind, which took the last free space. It is now removed, also after a crash.
-- **Zeros at the end of the log after a power loss no longer keep a tenant from opening.**
-- **A second server on the same data directory refuses to start.** Both accepted the same times, and a
-  compaction by one threw away what the other had written: 300 of 800 bookings in a test. **A rolling
-  update, which starts the new version before it stops the old one, now fails instead of losing
-  bookings**; stop the old one first. 0.6.0 and older do not take part in this, so the first update to
-  this version needs that care too.
-- **A server that cannot write its own log keeps running.** With that log on a full disk, or its
-  collector gone, the whole server ended.
-- **Stopping the server no longer takes ten seconds while an app is connected.** It waited for idle
-  connections to close by themselves. Now only running statements are waited for.
-- **A data directory that cannot be written to is reported at the start**, not with the first booking.
-
-## [0.6.0] - 2026-12-30
+## [0.6.0] - 2026-12-31
 
 The WAL format is unchanged (still 2): 0.5.0 can read what this release writes, so rolling back needs
 no restore. It brings the bugs below back.
@@ -55,6 +12,10 @@ no restore. It brings the bugs below back.
 What a caller is most likely to notice: committing an expired hold is always refused, with 42704 where it
 was 40001 if somebody else had taken the time; an INSERT of several resources or rules is all or
 nothing; and INSERT replies say `INSERT 0 <rows>`.
+
+**Before you update, stop the old version.** A second server on the same data directory now refuses to
+start, so a rolling update, which starts the new version first, fails. 0.5.0 and older do not check
+this: next to one of them bookings can be lost.
 
 ### Added
 - **Look up one hold or booking by its id**: `SELECT * FROM holds WHERE id = '…'` and the same for
@@ -81,8 +42,42 @@ nothing; and INSERT replies say `INSERT 0 <rows>`.
   refused. A crash during the write can still keep the first rows; the caller then never got an answer.
 - **Listeners get such a statement's changes all at once**, as they do for a batch of bookings. One
   that falls more than 256 changes behind gets the usual `Lagged` notification and should read again.
+- **People booking several seats at once no longer queue for the disk one after the other.** Multi-row
+  statements now share a flush with whatever else is waiting, as single rows always did. With 16 callers
+  holding three seats each, one took 98 ms and now takes 12 ms (medians, M3 Pro).
+- **On a server with one core, reads no longer wait for the disk.** Each write held the only worker thread
+  until its flush was done. With four callers writing, a read took 32 ms and now takes 0.18 ms (medians,
+  M3 Pro, one worker thread), and a disk that hangs no longer stops reads.
+- **Large tenants no longer stop for a log rewrite every few seconds.** All writes wait while the log is
+  compacted. That happened after every 1,000 changes, however large the log, and now once the log has
+  doubled. `DELTAT_COMPACT_THRESHOLD` is still the least number of changes. The log can take up to about
+  twice the space it needs in between. With 500,000 bookings the longest wait was 7.5 s and is now 0.08 s.
+- **Past bookings are collected every hour**, not every minute, because each time the log is rewritten.
+- **Holds that run out at the same moment are free at the same moment.** They were released one after
+  the other, each with its own wait for the disk: 0.7 s for 300, now 4 ms.
+- **`SELECT * FROM resources WHERE parent_id = '…'` reads only the children.** It went through every
+  resource of the tenant: 0.45 ms among 5,000, now 0.06 ms and the same for any number.
+- **Watching a calendar no longer costs memory after the last watcher has left.** About 60 KB stayed until
+  the resource was deleted. After 10,000 calendars had been watched once, the server held 642 MB, now
+  165 MB.
 
 ### Fixed
+- **A second server on the same data directory refuses to start.** Both accepted the same times, and a
+  compaction by one threw away what the other had written: 300 of 800 bookings in a test.
+- **A damaged record length no longer cuts off the bookings behind it.** If the length of a record in the
+  last megabyte of the log was damaged, opening the log took everything from there on for a torn last
+  write and removed it for good. The log is now refused and left as it was, as for any other damage in
+  the middle.
+- **A write refused because the disk failed no longer comes back.** Its record could be whole in the log
+  although its caller had been told it failed, and the rebuilt tenant then showed that booking.
+- **A full disk stays as full as the data makes it.** A compaction that ran out of space left its
+  half-written copy behind, which took the last free space. It is now removed, also after a crash.
+- **Zeros at the end of the log after a power loss no longer keep a tenant from opening.**
+- **A server that cannot write its own log keeps running.** With that log on a full disk, or its
+  collector gone, the whole server ended.
+- **Stopping the server no longer takes ten seconds while an app is connected.** It waited for idle
+  connections to close by themselves. Now only running statements are waited for.
+- **A data directory that cannot be written to is reported at the start**, not with the first booking.
 - **A refusal or a lookup by id no longer rests on a write that a crash can still undo.** While a
   commit was on its way to disk, repeating it was refused as already done. If the server died or the
   disk was full at that moment, the booking was gone. Refusals with 42704 or 23505, and reading one
