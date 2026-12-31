@@ -1034,6 +1034,7 @@ pub async fn process_connection_with_auth(
         if in_startup {
             let msg = tokio::select! {
                 _ = &mut startup_deadline => break,
+                _ = tenant_manager.stopping.cancelled() => break,
                 msg = socket.next() => msg,
             };
             match msg {
@@ -1076,6 +1077,10 @@ pub async fn process_connection_with_auth(
                 }
                 _ = &mut idle_deadline => {
                     tracing::info!("closing connection: idle timeout");
+                    break;
+                }
+                _ = tenant_manager.stopping.cancelled() => {
+                    tracing::info!("closing connection: the server is stopping");
                     break;
                 }
                 msg = socket.next() => Action::Message(msg),

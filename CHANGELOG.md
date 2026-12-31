@@ -36,6 +36,16 @@ All notable changes to deltat are documented here. The format follows
 - **A full disk stays as full as the data makes it.** A compaction that ran out of space left its
   half-written copy behind, which took the last free space. It is now removed, also after a crash.
 - **Zeros at the end of the log after a power loss no longer keep a tenant from opening.**
+- **A second server on the same data directory refuses to start.** Both accepted the same times, and a
+  compaction by one threw away what the other had written: 300 of 800 bookings in a test. **A rolling
+  update, which starts the new version before it stops the old one, now fails instead of losing
+  bookings**; stop the old one first. 0.6.0 and older do not take part in this, so the first update to
+  this version needs that care too.
+- **A server that cannot write its own log keeps running.** With that log on a full disk, or its
+  collector gone, the whole server ended.
+- **Stopping the server no longer takes ten seconds while an app is connected.** It waited for idle
+  connections to close by themselves. Now only running statements are waited for.
+- **A data directory that cannot be written to is reported at the start**, not with the first booking.
 
 ## [0.6.0] - 2026-12-30
 
