@@ -13,6 +13,13 @@ All notable changes to deltat are documented here. The format follows
 - **On a server with one core, reads no longer wait for the disk.** Each write held the only worker thread
   until its flush was done. With four callers writing, a read took 11 ms and now takes 0.14 ms (medians,
   M3 Pro, one worker thread), and a disk that hangs no longer stops reads.
+- **Large tenants no longer stop for a log rewrite every few seconds.** All writes wait while the log is
+  compacted. That happened after every 1,000 changes, however large the log, and now once the log has
+  doubled. `DELTAT_COMPACT_THRESHOLD` is still the least number of changes. The log can take up to about
+  twice the space it needs in between. With 500,000 bookings the longest wait was 7.5 s and is now 0.08 s.
+- **Past bookings are collected every hour**, not every minute, because each time the log is rewritten.
+- **Holds that run out at the same moment are free at the same moment.** They were released one after
+  the other, each with its own wait for the disk: 0.7 s for 300, now 4 ms.
 
 ### Fixed
 - **A damaged record length no longer cuts off the bookings behind it.** If the length of a record in the

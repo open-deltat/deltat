@@ -20,23 +20,30 @@ pub async fn run_reaper(engine: Arc<Engine>) {
         if engine.is_failed() {
             return;
         }
-        let now = engine.now_ms();
-        let expired = engine.collect_expired_holds(now);
-        for (hold_id, _resource_id) in expired {
-            match engine.expire_hold(hold_id).await {
-                Ok(_) => info!("reaped expired hold {hold_id}"),
-                Err(e) => {
-                    // May already have been released, that's fine
-                    tracing::debug!("reaper skip {hold_id}: {e}");
-                }
-            }
-        }
+        expire_due_holds(&engine).await;
     }
 }
 
-/// Background task that periodically collects past bookings and expired holds.
+/// All at once, so that they share a flush. One after another, each would wait for one of its own.
+async fn expire_due_holds(engine: &Engine) {
+    let due = engine.collect_expired_holds(engine.now_ms());
+    let expiring = due.into_iter().map(|(hold_id, _resource_id)| async move {
+        match engine.expire_hold(hold_id).await {
+            Ok(_) => info!("reaped expired hold {hold_id}"),
+            Err(e) => {
+                // May already have been released, that's fine
+                tracing::debug!("reaper skip {hold_id}: {e}");
+            }
+        }
+    });
+    futures::future::join_all(expiring).await;
+}
+
+/// Background task that periodically collects past bookings and expired holds. Hourly, because it
+/// compacts afterwards, so that a collected booking's label leaves the disk too, and on a busy tenant
+/// some booking passes the retention every minute.
 pub async fn run_gc(engine: Arc<Engine>, retention_ms: i64) {
-    let mut interval = tokio::time::interval(Duration::from_secs(60));
+    let mut interval = tokio::time::interval(Duration::from_secs(60 * 60));
     loop {
         interval.tick().await;
         if engine.is_failed() {
@@ -57,8 +64,7 @@ pub async fn run_gc(engine: Arc<Engine>, retention_ms: i64) {
     }
 }
 
-/// Background task that compacts the WAL after a threshold of mutations.
-/// Checks every 10 seconds, only compacts when appends since last compaction exceed `threshold`.
+/// Background task that compacts the WAL when `compaction_due` says so. Checks every 10 seconds.
 pub async fn run_compactor(engine: Arc<Engine>, threshold: u64) {
     let mut interval = tokio::time::interval(Duration::from_secs(10));
     loop {
@@ -66,7 +72,7 @@ pub async fn run_compactor(engine: Arc<Engine>, threshold: u64) {
         if engine.is_failed() {
             return;
         }
-        if engine.wal_appends_since_compact().await >= threshold {
+        if compaction_due(&engine, threshold).await {
             match engine.compact_wal().await {
                 Ok(()) => info!("WAL compacted"),
                 Err(e) => tracing::warn!("WAL compaction failed: {e}"),
@@ -75,12 +81,19 @@ pub async fn run_compactor(engine: Arc<Engine>, threshold: u64) {
     }
 }
 
+/// Compaction rewrites everything that still counts and holds up every write meanwhile, so it waits
+/// until the log is about twice as long as it needs to be.
+async fn compaction_due(engine: &Engine, threshold: u64) -> bool {
+    engine.wal_appends_since_compact().await >= threshold.max(engine.store.record_count() as u64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::*;
     use crate::notify::NotifyHub;
     use std::path::PathBuf;
+    use std::sync::atomic::Ordering;
     use ulid::Ulid;
 
     fn test_wal_path(name: &str) -> PathBuf {
@@ -121,6 +134,43 @@ mod tests {
 
         let expired_after = engine.collect_expired_holds(now);
         assert!(expired_after.is_empty());
+    }
+
+    #[tokio::test]
+    async fn holds_that_run_out_together_wait_for_the_disk_together() {
+        let engine = Arc::new(Engine::new(test_wal_path("reaper_together.wal"), Arc::new(NotifyHub::new())).unwrap());
+        let now = engine.now_ms();
+        for _ in 0..40 {
+            let rid = Ulid::new();
+            engine.create_resource(rid, None, None, 1, None).await.unwrap();
+            engine.place_hold(Ulid::new(), rid, Span::new(1000, 2000), now - 1000).await.unwrap();
+        }
+        engine.wal_faults.delay_ms.store(20, Ordering::Relaxed);
+        let before = engine.wal_faults.flushes.load(Ordering::Relaxed);
+
+        expire_due_holds(&engine).await;
+
+        assert!(engine.collect_expired_holds(engine.now_ms()).is_empty());
+        let flushes = engine.wal_faults.flushes.load(Ordering::Relaxed) - before;
+        assert!(flushes <= 2, "40 holds waited for {flushes} flushes");
+    }
+
+    /// Rewriting a log of 100 records for every 10 changes makes each change cost 10.
+    #[tokio::test]
+    async fn a_log_is_compacted_once_it_has_doubled_and_not_before() {
+        let engine = Engine::new(test_wal_path("reaper_doubled.wal"), Arc::new(NotifyHub::new())).unwrap();
+        let resources = |n: usize| (0..n).map(|_| (Ulid::new(), None, None, 1, None)).collect();
+        engine.batch_create_resources(resources(100)).await.unwrap();
+        engine.compact_wal().await.unwrap();
+
+        engine.batch_create_resources(resources(10)).await.unwrap();
+        assert!(!compaction_due(&engine, 10).await, "10 changes to a log of 100 records");
+
+        for id in engine.store.resource_ids().into_iter().take(55) {
+            engine.delete_resource(id).await.unwrap();
+        }
+        assert!(compaction_due(&engine, 10).await, "half of the log is of no use any more");
+        assert!(!compaction_due(&engine, 1000).await, "fewer changes than the operator's threshold");
     }
 
     #[test]

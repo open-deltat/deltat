@@ -44,6 +44,11 @@ impl InMemoryStore {
         self.resources.len()
     }
 
+    /// How many records a freshly compacted log holds: one for each resource, rule, hold and booking.
+    pub fn record_count(&self) -> usize {
+        self.resources.len() + self.entity_to_resource.len()
+    }
+
     pub fn contains_resource(&self, id: &Ulid) -> bool {
         self.resources.contains_key(id)
     }
