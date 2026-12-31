@@ -99,6 +99,35 @@ fn a_folder_it_cannot_write_to_stops_the_server_at_the_start() {
     assert!(!ended.expect("the server runs although it can write nothing").success());
 }
 
+/// The client crashes, or its network goes, after it has sent a booking for a whole group.
+#[tokio::test]
+async fn a_client_that_vanishes_leaves_its_whole_batch_or_none() {
+    let port = free_port();
+    let mut server = Server::start(&data_dir(), port);
+    server.wait_until_listening();
+    let url = format!("host=127.0.0.1 port={port} user=deltat password=deltat dbname=test");
+    let (staying, connection) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+    tokio::spawn(connection);
+
+    for wait_ms in 0..8 {
+        let resource = Ulid::new();
+        staying.batch_execute(&format!("INSERT INTO resources (id, capacity) VALUES ('{resource}', 1)")).await.unwrap();
+        let seats: Vec<String> =
+            (0..500).map(|i| format!("('{}', '{resource}', {}, {})", Ulid::new(), i * 10, i * 10 + 10)).collect();
+        let sql = format!(r#"INSERT INTO bookings (id, resource_id, start, "end") VALUES {}"#, seats.join(","));
+
+        let (leaving, connection) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+        let connection = tokio::spawn(connection);
+        let _ = tokio::time::timeout(Duration::from_millis(wait_ms), leaving.batch_execute(&sql)).await;
+        connection.abort();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let select = format!("SELECT * FROM bookings WHERE resource_id = '{resource}'");
+        let rows = staying.query(&select, &[]).await.unwrap().len();
+        assert!(rows == 0 || rows == 500, "{rows} of 500 bookings are left");
+    }
+}
+
 /// The log goes to a file on a disk that is full, or to a collector that has gone.
 #[tokio::test]
 async fn a_server_that_cannot_write_its_log_keeps_answering() {
