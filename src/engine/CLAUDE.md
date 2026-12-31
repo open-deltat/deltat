@@ -65,6 +65,11 @@ deleted one is acknowledged and then nowhere. `tests/deletion.rs` pins this per 
 A write moves from the second to the first only if a reader seeing it early can show **less**
 availability, never more. `tests/read_path.rs` pins both sides.
 
+A list may for a few milliseconds show a booking that a crash still takes back. A refusal because an
+id is gone or taken, and a lookup of one hold or booking by id, may not: `wire::execute_command`, which
+every answer passes, waits with `Engine::settled` before it sends one (INV-12). Whoever answers from
+the engine by another way must do the same, with no lock held.
+
 Memory never changes without a record in the log, garbage collection included. An id freed only in
 memory can be used again, and a restart then brings the old entry back beside the new one. Collection
 is the one write that frees time on the early path: what it frees is long past.

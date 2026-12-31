@@ -4,7 +4,6 @@
 //! each `Event` to them. Keeping the maps here lets the rest of the engine treat state access
 //! as method calls rather than reaching into shared containers.
 
-use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 use ulid::Ulid;
 
@@ -101,17 +100,6 @@ impl InMemoryStore {
 
     pub fn map_entity(&self, entity_id: Ulid, resource_id: Ulid) {
         self.entity_to_resource.insert(entity_id, resource_id);
-    }
-
-    /// `map_entity`, unless something has the id already. Returns whether the id was free.
-    pub fn claim_entity(&self, entity_id: Ulid, resource_id: Ulid) -> bool {
-        match self.entity_to_resource.entry(entity_id) {
-            Entry::Vacant(free) => {
-                free.insert(resource_id);
-                true
-            }
-            Entry::Occupied(_) => false,
-        }
     }
 
     pub fn unmap_entity(&self, entity_id: &Ulid) {

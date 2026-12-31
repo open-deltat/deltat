@@ -63,6 +63,27 @@ async fn a_rule_and_a_booking_with_one_id_on_two_resources() {
     .await;
 }
 
+/// Whoever is refused because an id is taken asks `settled` whether the disk has it. That is only right
+/// if an id is never taken before its record is counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_id_is_taken_and_its_record_counted_in_one_step() {
+    let engine = Arc::new(Engine::new(test_wal_path("one_id_counted.wal"), Arc::new(NotifyHub::new())).unwrap());
+    let (id, rid) = (Ulid::new(), Ulid::new());
+    engine.create_resource(rid, None, None, 1, None).await.unwrap();
+
+    let writes = {
+        let counting = engine.queued.lock().unwrap();
+        let writer = engine.clone();
+        let writes = tokio::spawn(async move { writer.confirm_booking(id, rid, SPAN, None).await });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(engine.get_resource_for_entity(&id), None, "taken before it was counted");
+        drop(counting);
+        writes
+    };
+    writes.await.unwrap().unwrap();
+    assert_eq!(engine.get_resource_for_entity(&id), Some(rid));
+}
+
 /// Calls `claim_new_ids` directly: a batch gets this far with a taken id only when another thread takes
 /// it in the instant after the batch's own check, which no test can time.
 #[tokio::test]
